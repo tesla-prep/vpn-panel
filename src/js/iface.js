@@ -185,7 +185,7 @@ export function IfaceDetail({ node: rawNode, iface: rawIface }) {
         lead=${html`<div class="search hdr"><${Ic} i="search"/><input placeholder=${T("Search title, user, address…")} value=${q} onInput=${e => setQ(e.target.value)}/></div>`}
         actions=${Store.ifaceGone[node + "|" + iface] ? null
           : html`<button class="btn btn-mini" disabled=${blocked} title=${blocked ? T("Unavailable while the node is down / converting") : ""} onClick=${() => openCreatePeer({ node, iface, lock: true })}><${Ic} i="plus"/> ${T("Add peer")}</button>`}>
-      <${PeerGrid} rows=${ifaceFiltered} agg=${false} node=${node} iface=${iface} shownByPeer=${ifaceShown} q=${q} blocked=${blocked}/>
+      <${PeerGrid} rows=${ifaceFiltered} agg=${false} node=${node} iface=${iface} shownByPeer=${ifaceShown} q=${q} blocked=${blocked} showHandshake=${true}/>
     <//>
 
     ${orphans.length ? html`<div id="iface-orphans"><${Panel} icon="warn" title=${T("Unmanaged on this interface")} tone="warn" pad=${false}

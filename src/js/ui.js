@@ -881,6 +881,8 @@ export function uncatPop(trigger) {
 
 export function gridStatusBadge(t, p, re) {
   const st = t.status || p.status;
+  const kind = targetType(t);
+  const onlineTip = st === "online" && (kind === "wg" || kind === "awg") ? T("WireGuard and AmneziaWG peers are online after a recent handshake (180 seconds by default; configurable on the node).") : "";
   const reason = (t.down ? T("Interface {iface} is down — {why}", { iface: t.iface, why: t.down })
     : st === "blocked" ? (t.fault === "churn" ? churnReason() : blockedReason(t.type))
     : (p.reason || statusReason(st))) || "";
@@ -893,7 +895,7 @@ export function gridStatusBadge(t, p, re) {
     const ptitle = kv ? "" : turnProxyTitle(t.node, t.viaTurn);
     return html`<span class="turnwrap" title="">
       <span class="badge b-turn" style=${"--tfc:" + tc}><span class="sdot"></span>${statusLabel(st)}</span>
-      <span class="turnbub">${T("Connected via")} <span class="tg tg-turn" style=${"--tfc:" + tc}>${tn}</span>${ptitle ? html` <b class="turnbub-t">${ptitle}</b>` : null}</span></span>`;
+      <span class="turnbub">${T("Connected via")} <span class="tg tg-turn" style=${"--tfc:" + tc}>${tn}</span>${ptitle ? html` <b class="turnbub-t">${ptitle}</b>` : null}${onlineTip ? html`<br/>${onlineTip}` : null}</span></span>`;
   }
   if (re) {
     return html`<span class="turnwrap" title="">
@@ -906,7 +908,7 @@ export function gridStatusBadge(t, p, re) {
       <${Badge} s=${st}/>
       <span class="turnbub statusbub"><span class="statusbub-h" style=${"color:" + bc}><${Ic} i="warn"/>${statusLabel(st)}</span>${reason}</span></span>`;
   }
-  return html`<${Badge} s=${st} title=${reason}/>`;
+  return html`<${Badge} s=${st} title=${reason || onlineTip}/>`;
 }
 export function badgeWithReason(st, reason) {
   reason = reason || statusReason(st);

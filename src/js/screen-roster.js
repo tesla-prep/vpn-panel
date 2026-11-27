@@ -1,4 +1,4 @@
-import { ago, seen, isMobile } from "./util.js";
+import { ago, isMobile } from "./util.js";
 import { T, Tsplit, Trich, plural, srvVerb, srvDetail, srvName } from "./i18n.js";
 import { Store, api, useStore } from "./store.js";
 import { ifaceIsAll, targetType } from "./model.js";
@@ -173,7 +173,6 @@ export function UserRow({ user, onlineOnly, q, nested }) {
           return html`${pc}${user.peerCount ? html`${sep}${onc}` : null}`;
         })()}</span>
         <span class="u-servers">${nodesChip(srvNodes)}</span>${nodesTap(srvNodes, user.name)}
-        <span class="u-last">${st.last == null ? html`<span class="u-never">${T("Never")}</span>` : html`<span class="when">${seen(st.last)}</span>`}</span>
         <span class="u-thru">${rateCell(st.rx, st.tx)}</span>
         ${  isMobile() ? null
           : html`<span class="u-total clk" role="button" tabindex="0" title=${T("Open this user's traffic — graph and devices")}

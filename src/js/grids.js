@@ -26,7 +26,7 @@ import htm from "htm";
 
 const html = htm.bind(h);
 
-export function PeerGrid({ rows, agg, node, iface, shownByPeer, q, blocked, hideUser, loc, sort, dir, onSort, ranged, owner }) {
+export function PeerGrid({ rows, agg, node, iface, shownByPeer, q, blocked, hideUser, loc, sort, dir, onSort, ranged, owner, showHandshake = false }) {
   const arrow = c => sort === c ? (dir < 0 ? "↓ " : "↑ ") : "";
   const th = (c, label, cls) => onSort ? html`<th class=${(cls ? cls + " " : "") + "clk"} onClick=${() => onSort(c)}>${arrow(c)}${label}</th>` : html`<th class=${cls || ""}>${label}</th>`;
   const matchedOf = p => (p.targets || []).filter(d => (node === "*" || d.node === node) && ifaceMatch(d.iface, iface, d));
@@ -34,7 +34,7 @@ export function PeerGrid({ rows, agg, node, iface, shownByPeer, q, blocked, hide
     <thead><tr>${th("status", T("col|Status"), "h-status")}${loc
       ? html`${hideUser ? null : th("user", T("col|User"), "h-user")}${th("title", T("col|Title"), "h-title")}${th("address", T("col|Address"), "h-addr")}${th("server", T("col|Node"), "h-node")}`
       : html`${hideUser ? null : th("user", T("col|User"), "h-user")}${th("title", T("col|Title"), "h-title")}${agg ? th("server", node === "*" ? T("col|Node") : T("col|IF"), "h-node") : null}${th("address", T("col|Address"), "h-addr")}`
-    }${th("online", T("col|Online"), "h-online")}${th("rate", T("col|Rate") + " ↓↑", "h-rate")}${ranged ? th("rtotal", trafficRangeLabel() + " ↓↑", "h-total") : th("total", T("col|Total") + " ↓↑", "h-total")}<th class="h-acts"></th></tr></thead>
+    }${showHandshake ? th("online", T("col|Last handshake"), "h-online") : null}${th("rate", T("col|Rate") + " ↓↑", "h-rate")}${ranged ? th("rtotal", trafficRangeLabel() + " ↓↑", "h-total") : th("total", T("col|Total") + " ↓↑", "h-total")}<th class="h-acts"></th></tr></thead>
     <tbody>
       ${rows.length ? rows.map(({ p, t }) => {
         const u = p.user_id ? Store.user(p.user_id) : null;
@@ -59,7 +59,7 @@ export function PeerGrid({ rows, agg, node, iface, shownByPeer, q, blocked, hide
             </div></td>` : null;
             return html`${userCell}${titleCell}${srvAgg}${addrCell}`;
           })()}
-          <td data-label=${T("col|Online")} class="c-online"><span class="when">${seen(tgtSeenAge(t))}</span></td>
+          ${showHandshake ? html`<td data-label=${T("col|Last handshake")} class="c-online"><span class="when">${seen(tgtSeenAge(t))}</span></td>` : null}
           ${(() => { const xf = tgtXfer(t); return html`
           <td data-label=${T("col|Rate")} class="c-rate">${rateCell(xf ? xf.rx_speed : 0, xf ? xf.tx_speed : 0)}</td>
           <td data-label=${T("col|Total")} class="c-total">${ranged
@@ -80,7 +80,7 @@ export function PeerGrid({ rows, agg, node, iface, shownByPeer, q, blocked, hide
               ? html`<button class="iconbtn danger" disabled=${blocked} data-lbl=${T("Delete")} title=${blocked ? T("Unavailable while the node is down / converting") : T("Delete peer")} onClick=${() => confirmDeletePeer(p)}><${Ic} i="trash"/></button>`
               : html`<button class="iconbtn danger" disabled=${blocked} data-lbl=${T("Unassign")} title=${blocked ? T("Unavailable while the node is down / converting") : T("Unassign peer")} onClick=${() => confirmUnassign(p)}><${Ic} i="link"/></button>`}
           </td></tr>`;
-      }) : html`<tr><td colspan=${((agg || loc) ? 9 : 8) - (hideUser ? 1 : 0)} class="empty"><b>${q ? T("No matches") : T("No peers here")}</b>${q ? T("Try a different search.") : (!agg ? T("Create one, or copy an existing peer onto this interface.") : T("No peers deployed yet."))}</td></tr>`}
+      }) : html`<tr><td colspan=${((agg || loc) ? 8 : 7) - (hideUser ? 1 : 0) + (showHandshake ? 1 : 0)} class="empty"><b>${q ? T("No matches") : T("No peers here")}</b>${q ? T("Try a different search.") : (!agg ? T("Create one, or copy an existing peer onto this interface.") : T("No peers deployed yet."))}</td></tr>`}
     </tbody></table></div>`;
 }
 
@@ -89,7 +89,7 @@ export function UsersHeader({ sort, dir, onSort }) {
   const th = (c, label, cls) => html`<span class=${"clk" + (cls ? " " + cls : "")} onClick=${() => onSort(c)}>${arrow(c)}${label}</span>`;
   return html`<div class="uhead">
     <span></span>${th("status", T("col|Status"))}${th("name", T("col|User"))}
-    <span class="u-right">${th("peers", T("col|Peers"), "uh-pc")}${th("nodes", T("col|Nodes"), "uh-srv")}${th("last", T("col|Online"))}${th("rate", T("col|Rate") + " ↓↑", "uh-r uh-rate")}${th("rtotal", trafficRangeLabel() + " ↓↑", "uh-r")}<span></span></span>
+    <span class="u-right">${th("peers", T("col|Peers"), "uh-pc")}${th("nodes", T("col|Nodes"), "uh-srv")}${th("rate", T("col|Rate") + " ↓↑", "uh-r uh-rate")}${th("rtotal", trafficRangeLabel() + " ↓↑", "uh-r")}<span></span></span>
   </div>`;
 }
 
@@ -111,9 +111,9 @@ export function sortField(view, sk, dk, cols, defdir, reset) {
       onClick=${() => { view[dk] = -(view[dk] || 1); reset(); }}>${view[dk] < 0 ? "↓" : "↑"}</button></div>`;
 }
 export const PEER_SORT = () => [["status", T("col|Status")], ["title", T("col|Title")], ["user", T("col|User")], ["server", T("col|Node")],
-  ["address", T("col|Address")], ["online", T("col|Online")], ["rate", T("col|Rate")], ["total", T("col|Total")]];
+  ["address", T("col|Address")], ["rate", T("col|Rate")], ["total", T("col|Total")]];
 export const USER_SORT = () => [["status", T("col|Status")], ["name", T("col|User")], ["peers", T("col|Peers")], ["nodes", T("col|Nodes")],
-  ["last", T("col|Online")], ["rate", T("col|Rate")]];
+  ["rate", T("col|Rate")]];
 export const filterBtn = (on, controls, key) => {
   const k = key || String(controls);
   if (_fsRedraw && _fsKey === k && _fsCtl !== controls) { _fsCtl = controls; queueMicrotask(_fsRedraw); }

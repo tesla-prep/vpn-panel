@@ -2408,7 +2408,7 @@ a.tg:hover{filter:brightness(1.25)}
 .editfoot{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:20px}
 .editfoot .grow{flex:1}
 .urow-head,.uhead{display:grid;grid-template-columns:20px 74px minmax(150px,1fr) auto;align-items:center;gap:12px;padding:0 14px}
-.u-right{display:grid;grid-template-columns:168px 120px 86px 168px 158px 144px;align-items:center;min-width:0}
+.u-right{display:grid;grid-template-columns:168px 120px 168px 158px 144px;align-items:center;min-width:0}
 .u-right>*{padding:0 14px;box-sizing:border-box;min-width:0}
 .urow-head{padding:11px 14px;cursor:pointer;transition:background .12s}
 .uhead{padding:2px 14px 7px;font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--faint)}
@@ -2450,9 +2450,7 @@ a.tg:hover{filter:brightness(1.25)}
 .turnwrap:hover .turnbub.servbub{display:grid}
 .servbub-row{display:contents}
 .servbub-pc{font-size:11px;color:var(--dim);justify-self:end}
-.u-last{font-size:11.5px;white-space:nowrap;color:var(--ink-2)}
 .u-thru,.u-total{justify-self:end;text-align:right;white-space:nowrap}
-.u-never{font-size:11px;color:var(--faint)}
 .u-acts{display:flex;align-items:center;gap:3px;justify-content:flex-end}
 .urow-body{border-top:1px solid var(--line);padding:12px 14px;background:var(--surface-2)}
 .peerspanel{display:flex;flex-direction:column}
@@ -2460,7 +2458,7 @@ a.tg:hover{filter:brightness(1.25)}
 .urow-body .peergrid{background:var(--surface)}
 @media (max-width:900px){
   .urow-head,.uhead{grid-template-columns:20px auto 1fr auto}
-  .u-counts,.u-servers,.uh-srv,.u-last,.u-thru,.u-total,.g-nets,.uhead .clk:nth-child(n+4){display:none}
+  .u-counts,.u-servers,.uh-srv,.u-thru,.u-total,.g-nets,.uhead .clk:nth-child(n+4){display:none}
   .u-right{grid-template-columns:auto}
   .uhead .u-right{display:none}
 }
@@ -2670,12 +2668,12 @@ a.tg:hover{filter:brightness(1.25)}
 .grp-n svg{width:12px;height:12px;color:var(--faint)}
 @media (min-width:901px) and (max-width:1290px){
   .u-thru,.uhead .uh-rate,.urow-body .peergrid th.h-rate,.urow-body .peergrid td.c-rate{display:none}
-  .u-right{grid-template-columns:168px 120px 86px 158px 144px}
+  .u-right{grid-template-columns:168px 120px 158px 144px}
 }
 @media (min-width:901px) and (max-width:1100px){
   .u-servers,.uh-srv,.g-peers,.uh-gpeers,.urow-body .peergrid th.h-node,.urow-body .peergrid td.c-node{display:none}
   .urow-head,.uhead{grid-template-columns:20px 74px minmax(110px,1fr) auto}
-  .u-right{grid-template-columns:140px 86px 158px 144px}
+  .u-right{grid-template-columns:140px 158px 144px}
   .urow-body .peergrid th.h-addr{width:140px}
 }
 .ugroups-field{margin-top:15px}
@@ -2984,7 +2982,7 @@ body.loggedout .tabs,body.loggedout .appbar-right,body.loggedout .appver{display
 .peergrid th.h-title{width:13%}
 .peergrid th.h-addr{width:11%}
 .peergrid th.h-node{width:16%}
-.peergrid th.h-online{width:8%}
+.peergrid th.h-online{width:15%}
 .peergrid th.h-rate{width:15%}
 .peergrid th.h-total{width:14%}
 .peergrid th.h-acts{width:11%}

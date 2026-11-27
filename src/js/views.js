@@ -166,7 +166,7 @@ export const userPeerViews = {};
 
 export function userStatTag(user) {
   const s = user.peerCount ? user.status : "empty";
-  return html`<span class=${"ustat s-" + s}>${s === "empty" ? T("No peers") : statusLabel(s)}</span>`;
+  return html`<span class=${"ustat s-" + s} title=${s === "online" ? T("At least one device is online. For WireGuard and AmneziaWG, online means a recent handshake (180 seconds by default; configurable on the node).") : ""}>${s === "empty" ? T("No peers") : statusLabel(s)}</span>`;
 }
 export function userStats(uid) {
   let rx = 0, tx = 0, rxb = 0, txb = 0, last = null;
