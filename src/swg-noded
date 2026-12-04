@@ -5431,7 +5431,7 @@ def _p2p_nft(mode, strict, oif, nofan, ih, route=None, logged=True, groups=(), p
 
 def _p2p_link_nets(node_cfg):
     out = set()
-    for ln in _relay_links(node_cfg):
+    for ln in _mesh_links(node_cfg):
         with contextlib.suppress(Exception):
             n = ipaddress.ip_network(_iface_subnet(node_cfg, ln), strict=False)
             if n.version == 4:
@@ -5893,7 +5893,7 @@ LOG_NS = "swg-node"
 LOG_MB_DEFAULT, LOG_MB_MIN = 100, 16
 LOG_NS_CONF = "/run/systemd/journald@%s.conf.d/swg.conf" % LOG_NS
 LOG_NS_DROPIN = "swg-ns.conf"
-LOG_NS_UNITS = ("swg-relay@.service", "vk-turn-proxy-.service", "swg-wdtt-.service", "swg-csqtt-.service")
+LOG_NS_UNITS = ("vk-turn-proxy-.service", "swg-wdtt-.service", "swg-csqtt-.service")
 LOG_DIR_DOCKER = os.path.join(STATE_DIR, "log")
 LOG_STATUS_EVERY_S = 60
 LOG_BUDGET_FILE = os.path.join(STATE_DIR, "log-budget")
@@ -6120,7 +6120,7 @@ def _supervised_logs():
 def _log_docker_caps(mb):
     if log_level() == LOG_OFF:
         return 0
-    n = 2 + len(_turn_record_raw()) + len(_RELAY) + len(_supervised_logs())
+    n = 2 + len(_turn_record_raw()) + len(_supervised_logs())
     return max(1 << 20, (mb << 20) // n)
 
 
@@ -6225,7 +6225,7 @@ LIVE_FIELDS = "MESSAGE,PRIORITY,_SYSTEMD_UNIT,UNIT,SYSLOG_IDENTIFIER,_TRANSPORT,
 _LIVE_UNIT_SRC = {"swg-panel-server": "panel", "swg-sub": "sub", "swg-netctl": "netctl", "swg-update": "update"}
 _LIVE_PANEL_KINDS = ("panel", "sub", "netctl", "update")
 LIVE_MESH_PRE = "swg_"
-_LIVE_UNIT_PRE = (("swg-relay@", "relay:"), ("vk-turn-proxy-", "turn:"), ("swg-wdtt-", "turn:"), ("swg-csqtt-", "turn:"),
+_LIVE_UNIT_PRE = (("vk-turn-proxy-", "turn:"), ("swg-wdtt-", "turn:"), ("swg-csqtt-", "turn:"),
                   ("wg-quick@", "iface:"), ("awg-quick@", "iface:"))
 _LIVE_OURS = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z ([EWNID]) ?")
 _LIVE_SYSLOG = re.compile(r"^([A-Z][a-z]{2}) +(\d+) (\d\d):(\d\d):(\d\d) (?:[\w.-]+\[\d+\]: )?")
@@ -6814,7 +6814,6 @@ def _live_plan(srcs, ifaces, rng=False):
             with contextlib.suppress(OSError):
                 servers.update({n: os.path.join(root, n, "server.log") for n in os.listdir(root)
                                 if os.path.isdir(os.path.join(root, n))})
-        relays = set(_RELAY) if sock else set()
         for s in srcs:
             kind, _, name = s.partition(":")
             if kind in _LIVE_PANEL_KINDS:
@@ -6833,10 +6832,6 @@ def _live_plan(srcs, ifaces, rng=False):
                 files += fs
                 ctrs += cs
                 st[s] = "ok" if fs or cs else "absent"
-            elif kind == "relay":
-                cs = [(_relay_cname(n), "relay:" + n) for n in sorted(relays) if name in ("*", n)]
-                ctrs += cs
-                st[s] = "ok" if cs else "absent"
             elif kind == "mesh":
                 st[s] = "unavailable"
             elif kind in ("iface", "kernel", "p2p"):
@@ -6852,10 +6847,6 @@ def _live_plan(srcs, ifaces, rng=False):
         if kind in ("noded", "sni", "dns"):
             st[s] = "off" if off else "ok"
             units.add("swg-noded.service")
-        elif kind == "relay":
-            us = {"swg-relay@%s.service" % n for n in _RELAY if name in ("*", n)}
-            st[s] = "off" if off and us else "ok" if us else "absent"
-            units |= us
         elif kind == "turn":
             us = {u for u in _live_units(("vk-turn-proxy-", "swg-wdtt-", "swg-csqtt-"))
                   if name == "*" or u in ("vk-turn-proxy-%s.service" % name, "swg-wdtt-%s.service" % name,
@@ -8972,7 +8963,8 @@ def _cascade_probe_tick():
     state["thread"].start()
 
 
-def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_conn=None, panel_cfg=None):
+def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_conn=None, panel_cfg=None,
+                      close_access=None):
     res = {"changed": 0, "errors": []}
     plan = plan or {}
     fwd = plan.get("forward") or []
@@ -8986,7 +8978,7 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     selector_tables.update(e["table"] for e in guards if _cascade_selector_guard(e))
     wan = _detect_wan()
     _CASCADE_PATHS["ready"] = []
-    paths_ok = _ensure_cascade_path_rules(origins, incoming, _relay_links(node_cfg), wan, res, choices)
+    paths_ok = _ensure_cascade_path_rules(origins, incoming, _mesh_links(node_cfg), wan, res, choices)
     _cascade_probe_config(origins if paths_ok else ())
     if (origins or choices) and not paths_ok:
         origin_marks = {e["table"] for e in origins} | {mark for mark, _, _ in choices}
@@ -9101,6 +9093,8 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     _store_static_guard(static_entries, _STATIC_EGRESS["local"])
     live_sig = _cascade_live_sig({str(p) for p in _band_tables(band)} | want_tables)
     if want_sig != live_sig:
+        if close_access is not None:
+            close_access()
         if fwd or smart_e or exit_ or arr_exit:
             _sysctl_ensure("net.ipv4.ip_forward", 1)
             wan = _detect_wan()
@@ -9168,6 +9162,8 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
             if _u:
                 run(["ip", "rule", "add", "fwmark", str(_u), "lookup", str(_t), "priority", str(_u)])
                 res["changed"] += 1
+        if not want_sig.issubset(_cascade_live_sig(want_tables)):
+            res["errors"].append("VPN routes could not be verified after installation")
     _ensure_fwd_iptables(fwd, exit_, _detect_wan(), res, default_egress_ip, devexit=devexit)
     _s5x_rules(devexit, res)
     blocked = {e["key"] for e in static_entries if not e.get("dev")}
@@ -9227,7 +9223,7 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
         _DOMTIER_CACHE["v"] = (dom_sig, domains)
     _shw = _smart_shadows(smart_e + [{"subnet": "@arr", "category": e["category"]} for e in arr_e], domains, _pats,
                           host_engine, insig=dom_sig, allow=_nb_allow)
-    _arr = ({"subnets": arr_subs, "entries": arr_e, "legs": list(_relay_links(node_cfg)),
+    _arr = ({"subnets": arr_subs, "entries": arr_e, "legs": list(_mesh_links(node_cfg)),
              "cln": _collapse4([p for p, _d in _cascade_local_routes(node_cfg)] + [e["subnet"] for e in exit_]
                               )} if arr_e else None)
     _name_cats = {c for c, v in domains.items() if v} | {c for k, byc in _pats.items() for c, v in (byc or {}).items() if v}
@@ -9253,6 +9249,7 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
         _ensure_sni_router(None, [], res)
     _ensure_doh_block([], sorted(_doh_mech), res)
     _ensure_mech_block(_mech, res, scan_allow=(smart or {}).get("scan_allow") or [])
+    res["access_ready"] = not res["errors"]
     _ensure_p2p((smart or {}).get("p2p"), _mech, node_cfg, res,
                 portok=(smart or {}).get("p2p_portok"),
                 fwd=(smart or {}).get("p2p_fwd"))
@@ -9840,12 +9837,6 @@ def _block_activity():
             pk = re.search(r"counter packets (\d+)", ln) if ("%#010x" % SNI_BLOCK_MARK) in ln else None
             if pk:
                 out.setdefault("*", {})["blocked"] = out.get("*", {}).get("blocked", 0) + int(pk.group(1))
-    with contextlib.suppress(Exception):
-        inp = _nft_kept(["nft", "list", "chain", "inet", RELAY_TABLE, "inp"], structural=False).stdout or ""
-        for ln in inp.splitlines():
-            pk = re.search(r"counter packets (\d+)", ln) if ("== %#010x" % SNI_BLOCK_MARK) in ln else None
-            if pk:
-                out.setdefault("*", {})["blocked"] = out.get("*", {}).get("blocked", 0) + int(pk.group(1))
     return out
 
 
@@ -9943,744 +9934,203 @@ SWG_INET_CHAIN = "SWG_INET"
 _INET = {"t": 0.0, "cum": None, "rate": {"up": 0.0, "down": 0.0}, "drate": {}}
 
 
-RELAY_BIN = next((c for c in (os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "swg-relay"),
-                              "/opt/swg-noded/swg-relay", "/usr/local/bin/swg-relay") if os.path.exists(c)),
-                 "/opt/swg-noded/swg-relay")
-RELAY_TABLE     = "swg_relay"
-RELAY_MARK      = 0x9c40
-RELAY_RT        = SWG_RT_BASE - 10
-RELAY_HOOK_PRI  = -140
-RELAY_PORT_BASE = 5590
-RELAY_CPU_MAX   = 90.0
-RELAY_QUOTA_PCT = 50
-RELAY_QUOTA_MAX = 90
-RELAY_BLACK_BASE   = 60
-RELAY_BLACK_MAX    = 900
-RELAY_SELFDIAL_MAX = 5
-RELAY_DIVERT_MIN   = 1
-RELAY_MSS_HEADROOM = 80
-
-_RELAY = {}
-_RELAY_ARM = {"sig": None, "since": 0.0, "why": ""}
+_MESH_LINKS = {"key": None, "links": ()}
 
 
-def _relay_iid(iface, peer=""):
-    peer = (peer or "").strip()
-    return iface + ("." + peer if peer else "")
-
-
-def _relay_unit(iface):
-    return "swg-relay@" + iface + ".service"
-
-
-RELAY_DIR_LOCAL = "/var/lib/swg-noded/relay"
-def _relay_cname(iface): return "swg-relay-" + iface
-
-
-_RELAY_UNITS = {"at": None}
-
-
-def _relay_existing():
-    out = set()
-    with contextlib.suppress(OSError):
-        out = {f[:-4] for f in os.listdir(RELAY_ENV_DIR) if f.endswith(".env")}
-    if _RELAY_UNITS["at"] is None:
-        _RELAY_UNITS["at"] = set()
-        if NODE_KIND == "docker":
-            r = run(["docker", "ps", "-a", "--filter", "name=" + _relay_cname(""), "--format", "{{.Names}}"])
-            for ln in (r.stdout or "").split():
-                if ln.startswith(_relay_cname("")):
-                    _RELAY_UNITS["at"].add(ln[len(_relay_cname("")):])
-        else:
-            r = run(["sh", "-c", "systemctl list-units --all --plain --no-legend 'swg-relay@*.service' "
-                                 "2>/dev/null | awk '{print $1}'"])
-            for ln in (r.stdout or "").split():
-                m = re.match(r"^swg-relay@(.+)\.service$", ln.strip())
-                if m:
-                    _RELAY_UNITS["at"].add(m.group(1))
-    return out | _RELAY_UNITS["at"]
-
-def _relay_capable():
-    if NODE_KIND == "docker":
-        if not SWG_HOST_NODE_DIR:
-            return False, "this container has no host data directory mapped (SWG_HOST_NODE_DIR)"
-        if not SWG_TURN_IMAGE:
-            return False, "this container was installed without a runner image (SWG_TURN_IMAGE)"
-        if time.time() - _RELAY_CAP["docker_ok_at"] >= 60:
-            if run(["docker", "version", "--format", "{{.Server.Version}}"]).returncode != 0:
-                return False, "this container cannot reach the docker socket"
-            _RELAY_CAP["docker_ok_at"] = time.time()
-        return True, ""
-    if _RELAY_CAP["systemd"] is None:
-        _r = run(["systemctl", "--version"])
-        if _r.returncode == 124:
-            return False, "this node has no systemd to run the relay under"
-        _RELAY_CAP["systemd"] = _r.returncode == 0
-    if not _RELAY_CAP["systemd"]:
-        return False, "this node has no systemd to run the relay under"
-    return True, ""
-
-
-_RELAY_CAP = {"systemd": None, "docker_ok_at": 0.0}
-_RELAY_CG = {"path": "", "at": 0.0}
-
-
-def _relay_sock(iface):
-    if NODE_KIND == "docker":
-        return RELAY_DIR_LOCAL + "/" + iface + ".sock"
-    return "/run/swg-relay-" + iface + ".sock"
-
-
-def _relay_port(iid, plan_port=0):
-    if plan_port:
-        return int(plan_port)
-    return RELAY_PORT_BASE + (int(hashlib.sha256(iid.encode()).hexdigest()[:4], 16) % 300)
-
-
-def _iface_addr(iface):
-    out = run(["ip", "-4", "-o", "addr", "show", "dev", iface]).stdout or ""
-    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
-    return m.group(1) if m else ""
-
-
-def _relay_mss(gw, mark=0):
-    dev = ""
-    out = run(["ip", "route", "get", "1.1.1.1", "from", gw] + (["mark", str(mark)] if mark else [])).stdout or ""
-    m = re.search(r"\bdev (\S+)", out)
-    if m:
-        dev = m.group(1)
-    if not dev:
-        return 0
-    try:
-        with open("/sys/class/net/%s/mtu" % dev) as f:
-            mtu = int(f.read().strip())
-    except (OSError, ValueError):
-        return 0
-    return max(536, mtu - RELAY_MSS_HEADROOM)
-
-
-def _relay_status(iface, timeout=2.0):
-    s = None
-    try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect(_relay_sock(iface))
-        buf = b""
-        while b"\n" not in buf and len(buf) < 8192:
-            b = s.recv(4096)
-            if not b:
-                break
-            buf += b
-        return json.loads(buf.decode() or "{}") or None
-    except (OSError, ValueError):
-        return None
-    finally:
-        if s is not None:
-            with contextlib.suppress(OSError):
-                s.close()
-
-
-def _relay_cpu(iface, pid, now):
-    st = _RELAY.setdefault(iface, {})
-    try:
-        with open("/proc/%d/stat" % pid) as f:
-            parts = f.read().rsplit(") ", 1)[1].split()
-        ticks = (int(parts[11]) + int(parts[12])) / float(os.sysconf("SC_CLK_TCK"))
-    except (OSError, IndexError, ValueError):
-        return None
-    prev_t, prev_w = st.get("cputime"), st.get("cpuat")
-    st["cputime"], st["cpuat"] = ticks, now
-    if prev_t is None or not prev_w or now <= prev_w:
-        return None
-    return max(0.0, (ticks - prev_t) / (now - prev_w) * 100.0)
-
-
-def _relay_diverted():
-    r = run(["nft", "-j", "list", "table", "inet", RELAY_TABLE])
-    if r.returncode != 0:
-        return None
-    try:
-        obj = json.loads(r.stdout or "{}")
-    except ValueError:
-        return None
-    out = {}
-    for item in (obj.get("nftables") or []):
-        rule = (item or {}).get("rule") or {}
-        if rule.get("chain") != "pre":
-            continue
-        tag = str(rule.get("comment") or "")
-        if not tag.startswith(RELAY_SYN_TAG):
-            continue
-        n = 0
-        for e in (rule.get("expr") or []):
-            if isinstance(e, dict) and "counter" in e:
-                n += int((e["counter"] or {}).get("packets") or 0)
-        iid = tag[len(RELAY_SYN_TAG):]
-        out[iid] = out.get(iid, 0) + n
-    return out
-
-
-def _relay_probe(iface, now, diverted=None):
-    st = _RELAY.setdefault(iface, {})
-    s = _relay_status(iface)
-    if not s:
-        st.pop("loops", None)
-        return False, "relay not answering", {}
-    loops, prev = s.get("loops"), st.get("loops")
-    st["loops"] = loops
-    if not isinstance(loops, int):
-        return False, "relay status has no loop counter", s
-    if prev is not None and loops <= prev:
-        return False, "relay loop not turning (loops stuck at %d)" % loops, s
-    cpu = _relay_cpu(iface, s.get("pid") or 0, now)
-    st["cpu"] = cpu
-    if cpu is not None and cpu > RELAY_CPU_MAX:
-        st["hot"] = st.get("hot", 0) + 1
-        if st["hot"] >= 2:
-            return False, "relay over CPU budget (%.0f%% of one core, quota not enforcing)" % cpu, s
-    else:
-        st["hot"] = 0
-    rs, rs_prev = s.get("refused_self") or 0, st.get("refused_self")
-    st["refused_self"] = rs
-    if rs_prev is not None and rs - rs_prev >= RELAY_SELFDIAL_MAX:
-        return False, "relay is being dialled on its own port (%d refused since the last pass)" % (rs - rs_prev), s
-    _all = _relay_diverted() if diverted is None else diverted
-    dv = None if _all is None else int(_all.get(iface, 0))
-    dv_prev = st.get("diverted")
-    if dv is not None:
-        st["diverted"] = dv
-    ac, ac_prev = s.get("accepted") or 0, st.get("accepted")
-    st["accepted"] = ac
-    _up, _up_prev = s.get("uptime_s"), st.get("uptime_s")
-    if _up is not None and _up_prev is not None and _up < _up_prev:
-        st.pop("black_until", None); st["black_wait"] = RELAY_BLACK_BASE
-    elif s.get("pid") and st.get("pid") and s["pid"] != st["pid"]:
-        st.pop("black_until", None); st["black_wait"] = RELAY_BLACK_BASE
-    st["pid"], st["uptime_s"] = s.get("pid"), _up
-    if now < st.get("black_until", 0):
-        return False, ("relay took traffic and accepted none; holding the forwarding path for %ds"
-                       % int(st["black_until"] - now)), s
-    if dv is None or dv_prev is None or ac_prev is None:
-        pass
-    elif dv - dv_prev >= RELAY_DIVERT_MIN and ac <= ac_prev:
-        st["mute"] = st.get("mute", 0) + 1
-        if st["mute"] >= 2:
-            st["mute"] = 0
-            st["black_wait"] = min(RELAY_BLACK_MAX, int(st.get("black_wait") or RELAY_BLACK_BASE) * 2)
-            st["black_until"] = now + st["black_wait"] / 2
-            return False, ("relay took %d diverted packets and accepted none — the divert is a blackhole"
-                           % (dv - dv_prev)), s
-    else:
-        st["mute"] = 0
-        if ac > (ac_prev or 0):
-            st["black_wait"] = RELAY_BLACK_BASE
-    if prev is None:
-        return False, "relay just seen, waiting for a second sample", s
-    return True, "", s
-
-
-RELAY_RULE_TAG = "swg-relay:"
-RELAY_SYN_TAG = "swg-relay-syn:"
-_RELAY_LINKS = {"key": None, "links": ()}
-
-
-def _relay_links(node_cfg):
+def _mesh_links(node_cfg):
     ifs = (node_cfg or {}).get("interfaces") or {}
     key = tuple(sorted((str(n), str((c or {}).get("conf", "")) if isinstance(c, dict) else "") for n, c in ifs.items()))
-    if key != _RELAY_LINKS["key"]:
-        _RELAY_LINKS["links"] = tuple(sorted(n for n in ifs if _iface_is_mesh(node_cfg, n, _iface_subnet(node_cfg, n))))
-        _RELAY_LINKS["key"] = key
-    return _RELAY_LINKS["links"]
+    if key != _MESH_LINKS["key"]:
+        _MESH_LINKS["links"] = tuple(sorted(n for n in ifs if _iface_is_mesh(node_cfg, n, _iface_subnet(node_cfg, n))))
+        _MESH_LINKS["key"] = key
+    return _MESH_LINKS["links"]
 
 
-def _relay_rule_tag(iid):
-    return RELAY_RULE_TAG + iid
+VPN_ACCESS_TABLE = "swg_vpn_access"
+VPN_MESH_FLOW = 127
+_VPN_ACCESS_RULES = None
 
 
-def _relay_syn_tag(iid):
-    return RELAY_SYN_TAG + iid
+def _vpn_access_nft(clients, client_ips, links, transit, probes, active_links, client_paths):
+    def elements(values):
+        return " elements = { " + ", ".join(sorted(set(values))) + " };" if values else ""
 
+    def names(kind, devices):
+        return f"  set {kind} {{ type ifname;" + elements([f'"{d}"' for d in devices]) + " }"
 
-def _relay_nft(entries, guard_ports=(), links=()):
-    L = ["table inet %s" % RELAY_TABLE, "delete table inet %s" % RELAY_TABLE,
-         "table inet %s {" % RELAY_TABLE,
-         "  chain pre {",
-         "    type filter hook prerouting priority %d; policy accept;" % RELAY_HOOK_PRI]
-    forward_only = _collapse4(s for e in entries for s in (e.get("forward_only") or ()))
-    if forward_only:
-        L.append("    ip saddr { %s } return" % ", ".join(forward_only))
-    assert SNI_RESET_MARK & 0xfffe == SNI_BLOCK_MARK & 0xfffe
-    for S in sorted({e["subnet"] for e in entries}):
-        L.append("    ip saddr %s ct state != new meta mark & 0x0000fffe != %#010x meta l4proto tcp socket transparent 1 counter meta mark set 0x%x accept"
-                 % (S, SNI_BLOCK_MARK, RELAY_MARK))
-    for e in entries:
-        S, port = e["subnet"], e["port"]
-        _m = ("meta mark 0x%x " % e["mark"]) if e.get("mark") else ""
-        if not e.get("mark"):
-            _m = "meta mark & %#x == 0 " % P2P_BIT
-        _att = 'tcp flags syn / fin,syn,rst,ack fib daddr %soifname { %s } ' % (
-            ". mark " if e.get("mark") else "", ", ".join('"%s"' % d for d in links))
-        L.append('    ip saddr %s %smeta l4proto tcp %scounter comment "%s"'
-                 % (S, _m, _att, _relay_syn_tag(e["iid"])))
-        L.append('    ip saddr %s %smeta l4proto tcp %stproxy ip to :%d counter meta mark set 0x%x accept comment "%s"'
-                 % (S, _m, _att, port, RELAY_MARK, _relay_rule_tag(e["iid"])))
-    ports = sorted({e["port"] for e in entries} | set(guard_ports))
-    if entries:
-        L += ["  }"]
-    else:
-        L = [l for l in L if not l.startswith("  chain pre") and "hook prerouting" not in l]
-    if ports:
-        L += ["  chain inp {",
-              "    type filter hook input priority %d; policy accept;" % RELAY_HOOK_PRI]
-        for S in sorted({e["subnet"] for e in entries}):
-            L.append("    ip saddr %s fib daddr type != local meta mark & 0x0000ffff == %#010x meta l4proto tcp counter reject with tcp reset"
-                     % (S, SNI_BLOCK_MARK))
-            L.append("    ip saddr %s fib daddr type != local meta mark %#010x meta l4proto tcp counter reject with tcp reset"
-                     % (S, SNI_RESET_MARK))
-        for port in ports:
-            L.append("    fib daddr type local meta l4proto tcp th dport %d counter drop" % port)
-        L += ["  }"]
-    L += ["}"]
-    return "\n".join(L) + "\n"
-
-
-def _relay_note(state, why=""):
-    prev = _RELAY_ARM.get("noted")
-    now = (state, why)
-    if prev == now:
-        return
-    _RELAY_ARM["noted"] = now
-    log(LOG_INFO, "relay divert %s%s", state, (" — " + why) if why else "")
-
-
-def _relay_unroutable(entries, rules):
-    src = []
-    for l in rules:
-        m = re.match(r"^(\d+):\s+from ([0-9./]+) lookup (\d+)\b", l.strip())
-        if m and m.group(2) != "all":
-            src.append((int(m.group(1)), m.group(2), int(m.group(3))))
-    out = {}
-    for e in entries:
-        T = int(e.get("mark") or 0)
-        if not T:
-            continue
-        try:
-            net = ipaddress.ip_network(e["subnet"], strict=False)
-        except ValueError:
-            continue
-        if SWG_RT_UP_BASE <= T <= SWG_RT_UP_MAX:
-            if any(re.match(r"^\s*%d:\s+.*fwmark (0x%x|%d)\b.*lookup \d+" % (T, T, T), l) for l in rules):
-                continue
-            _want_tbl = T - SWG_RT_UP_BASE + SWG_RT_BASE
-            _falls_to = None
-            for pri, s_net, tbl in src:
-                try:
-                    other = ipaddress.ip_network(s_net, strict=False)
-                except ValueError:
-                    continue
-                if other.subnet_of(net) or net.subnet_of(other):
-                    _falls_to = tbl
-                    break
-            if _falls_to == _want_tbl:
-                continue
-            out[e["iid"]] = ("this leg's routing rule (fwmark %d) is not installed, so the relay's own "
-                             "connection would leave by %s instead of table %d"
-                             % (T, ("table %d" % _falls_to) if _falls_to else "this node's own address",
-                                _want_tbl))
-            continue
-        for pri, s_net, tbl in src:
-            if pri >= T:
-                continue
-            try:
-                other = ipaddress.ip_network(s_net, strict=False)
-            except ValueError:
-                continue
-            if other.subnet_of(net) or net.subnet_of(other):
-                out[e["iid"]] = ("routing for %s is claimed by rule %d (from %s lookup %d), which is "
-                                 "consulted before this leg's table %d" % (e["subnet"], pri, s_net, tbl, T))
-                break
-    return out
-
-
-def _relay_arm(entries, res, rules=None, guard_ports=(), links=()):
-    run(["ip", "route", "replace", "local", "default", "dev", "lo", "table", str(RELAY_RT)])
-    _rules = rules if rules is not None else (run(["ip", "rule", "show"]).stdout or "").splitlines()
-    have = any(("fwmark 0x%x" % RELAY_MARK) in l and ("lookup %d" % RELAY_RT) in l
-               for l in _rules)
-    if not have:
-        run(["ip", "rule", "add", "fwmark", str(RELAY_MARK), "lookup", str(RELAY_RT),
-             "priority", str(RELAY_RT)])
-    r = run(["nft", "-f", "-"], input_text=_relay_nft(entries, guard_ports, links))
-    if r.returncode != 0:
-        _relay_disarm(res)
-        res["errors"].append("relay divert: " + (r.stderr or "nft failed").strip())
-        return False
-    res["changed"] += 1
-    return True
-
-
-def _relay_disarm(res=None):
-    run(["nft", "delete", "table", "inet", RELAY_TABLE])
-    for _ in range(4):
-        if run(["ip", "rule", "del", "fwmark", str(RELAY_MARK), "lookup", str(RELAY_RT)]).returncode != 0:
-            break
-    run(["ip", "route", "flush", "table", str(RELAY_RT)])
-    if res is not None and _RELAY_ARM["sig"] is not None:
-        res["changed"] += 1
-
-
-def _relay_any_table():
-    return run(["nft", "list", "table", "inet", RELAY_TABLE]).returncode == 0
-
-
-def _relay_table_live():
-    r = run(["nft", "list", "table", "inet", RELAY_TABLE])
-    return r.returncode == 0 and "tproxy" in (r.stdout or "")
-
-
-RELAY_ENV_DIR = "/etc/swg-panel/relay"
-
-RELAY_SLICE = "swg-relay.slice"
-RELAY_SLICE_TMPL = """[Unit]
-Description=swg-relay CPU budget for this node
-Before=slices.target
-
-[Slice]
-CPUAccounting=yes
-CPUQuota=RELAY_QUOTAPCT%
-"""
-
-RELAY_UNIT_TMPL = """[Unit]
-Description=swg-relay (TCP-terminating relay) — %i
-After=network-online.target
-PartOf=swg-noded.service
-
-[Service]
-Type=simple
-EnvironmentFile=/etc/swg-panel/relay/%i.env
-ExecStart=RELAY_BIN_PATH --port ${RELAY_PORT} --bind ${RELAY_BIND} --mark ${RELAY_MARK} --cc ${RELAY_CC_UP} --cc-cli ${RELAY_CC_CLI} --mss ${RELAY_MSS} --status-sock ${RELAY_SOCK} --report 300
-Restart=always
-RestartSec=2
-CPUAccounting=yes
-Slice=swg-relay.slice
-Nice=10
-IOSchedulingClass=idle
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_RESOURCE
-LimitNOFILE=65536
-RuntimeDirectory=swg-relay
-ProtectHome=yes
-PrivateTmp=yes
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-
-def _relay_unit_text():
-    return RELAY_UNIT_TMPL.replace("RELAY_BIN_PATH", RELAY_BIN)
-
-
-def _relay_slice_text(quota_pct):
-    q = max(5, min(RELAY_QUOTA_MAX, int(quota_pct or RELAY_QUOTA_PCT)))
-    return RELAY_SLICE_TMPL.replace("RELAY_QUOTAPCT", str(q))
-
-
-def _relay_env_text(iface, e):
-    return ("RELAY_PORT=%d\nRELAY_BIND=%s\nRELAY_SOCK=%s\nRELAY_CC_UP=%s\nRELAY_CC_CLI=%s\nRELAY_MSS=%d\n"
-            "RELAY_MARK=%d\n"
-            % (e["port"], e["gw"], _relay_sock(iface), e.get("cc_up", ""), e.get("cc_cli", ""), e.get("mss") or 0,
-               int(e.get("up") or 0)))
-
-
-def _relay_write(path, text, dry=False):
-    with contextlib.suppress(OSError):
-        with open(path) as f:
-            if f.read() == text:
-                return False
-    if dry:
-        return True
-    with contextlib.suppress(OSError):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-    try:
-        with open(path + ".tmp", "w") as f:
-            f.write(text)
-        os.replace(path + ".tmp", path)
-        return True
-    except OSError:
-        return False
-
-
-def _relay_docker_cpus(quota_pct, n):
-    q = max(5, min(RELAY_QUOTA_MAX, int(quota_pct or RELAY_QUOTA_PCT)))
-    return max(0.05, round((q / 100.0) / max(1, n), 3))
-
-
-def _relay_docker_spec(iface, e, cpus):
-    return json.dumps({"img": SWG_TURN_IMAGE, "cpus": cpus, "port": e["port"], "bind": e["gw"],
-                       "mark": int(e.get("mark") or 0), "up": int(e.get("up") or 0),
-                       "mss": e.get("mss") or 0, "cc": e.get("cc_up", ""), "cli": e.get("cc_cli", "")},
-                      sort_keys=True)
-
-
-def _relay_docker_running(cn):
-    r = run(["docker", "inspect", "-f", "{{.State.Running}}|{{index .Config.Labels \"swg.relay.spec\"}}", cn])
-    if r.returncode != 0:
-        return False, ""
-    out = (r.stdout or "").strip().split("|", 1)
-    return (out[0] == "true"), (out[1] if len(out) > 1 else "")
-
-
-def _relay_supervise_docker(want, quota_pct, res):
-    host_dir = SWG_HOST_NODE_DIR + "/relay"
-    with contextlib.suppress(OSError):
-        os.makedirs(RELAY_DIR_LOCAL, exist_ok=True)
-    staged = RELAY_DIR_LOCAL + "/swg-relay"
-    with contextlib.suppress(OSError):
-        if not os.path.exists(staged) or open(staged, "rb").read() != open(RELAY_BIN, "rb").read():
-            shutil.copyfile(RELAY_BIN, staged + ".tmp"); os.chmod(staged + ".tmp", 0o755)
-            os.replace(staged + ".tmp", staged)
-    cpus = _relay_docker_cpus(quota_pct, len(want))
-    for iface in sorted(want):
-        e, cn = want[iface], _relay_cname(iface)
-        spec = _relay_docker_spec(iface, e, cpus)
-        alive, have = _relay_docker_running(cn)
-        if alive and have == spec:
-            continue
-        if _RELAY_ARM["sig"] is not None:
-            _relay_disarm(res)
-            _RELAY_ARM["sig"] = None; _RELAY_ARM["why"] = "relay restarting to pick up new settings"
-            _relay_note("DISARMED", _RELAY_ARM["why"])
-        run(["docker", "rm", "-f", cn], timeout=30)
-        r = run(["docker", "run", "-d", "--name", cn, "--network", "host", "--restart", "unless-stopped",
-                 "--cpus", str(cpus), "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
-                 "--security-opt", "no-new-privileges", "--label", "swg.relay.spec=" + spec,
-                 *docker_log_opts(),
-                 "-v", host_dir + ":" + RELAY_DIR_LOCAL,
-                 "--entrypoint", "python3", SWG_TURN_IMAGE, staged,
-                 "--port", str(e["port"]), "--bind", e["gw"], "--mark", str(int(e.get("up") or 0)),
-                 "--cc", e.get("cc_up", ""),
-                 "--cc-cli", e.get("cc_cli", ""), "--mss", str(e.get("mss") or 0),
-                 "--status-sock", _relay_sock(iface), "--report", "300"], timeout=60)
-        if r.returncode != 0:
-            res["errors"].append(("relay %s: docker run failed: %s" % (iface, (r.stderr or r.stdout or "").strip()))[:200])
+    mark_flow = f"ct label set ct label | {VPN_MESH_FLOW}"
+    reply = f"ct direction reply ct state established,related ct label {VPN_MESH_FLOW}"
+    sources = [f'"{dev}" . {address}' for dev, address in client_ips]
+    routes = [f'"{dev}" . {net} . "{out}"' for dev, out in sorted({(d, o) for d, _, o in transit})
+              for net in _collapse4(n for d, n, o in transit if (d, o) == (dev, out))]
+    forward_sources = [f'"{dev}" . {net}' for dev in sorted({d for d, _, _ in transit})
+                       for net in _collapse4(n for d, n, _ in transit if d == dev)]
+    lines = [f"table inet {VPN_ACCESS_TABLE} {{}}", f"delete table inet {VPN_ACCESS_TABLE}",
+             f"table inet {VPN_ACCESS_TABLE} {{", names("clients", clients), names("mesh", links),
+             names("active_mesh", active_links),
+             "  set client_ips { type ifname . ipv4_addr;" + elements(sources) + " }",
+             "  set transit_src { type ifname . ipv4_addr; flags interval;" + elements(forward_sources) + " }",
+             "  set transit_out { type ifname . ipv4_addr . ifname; flags interval;" + elements(routes) + " }",
+             "  chain ingress { type filter hook prerouting priority mangle - 25; policy accept;",
+             "    iifname @clients iifname . ip saddr @client_ips return",
+             "    iifname @clients counter drop",
+             f"    iifname @active_mesh {reply} return"]
+    for dev, (local, peer) in sorted(links.items()):
+        if local and peer:
+            lines.append(f'    iifname "{dev}" ip saddr {peer} ip daddr {local} icmp type {{ echo-request, echo-reply }} return')
+    lines += [f"    iifname @mesh iifname . ip saddr @transit_src {mark_flow} return",
+              "    iifname @mesh counter drop", "  }",
+              "  chain forwarding { type filter hook forward priority filter + 2; policy accept;"]
+    for dev, _, mark in client_paths:
+        if mark:
+            lines.append(f'    iifname @clients ct direction original meta mark {mark} oifname != "{dev}" counter drop')
+    lines += [
+              f"    iifname @mesh {reply} oifname @clients oifname . ip daddr @client_ips return",
+              f"    {reply} oifname @mesh oifname . ip daddr @transit_src return",
+              f"    iifname . ip saddr . oifname @transit_out {mark_flow} return",
+              "    iifname @mesh counter drop",
+              "    oifname @active_mesh iifname . ip saddr @client_ips jump client_mesh",
+              "    oifname @mesh counter drop", "  }",
+              "  chain client_mesh {"]
+    for dev, subnet, mark in client_paths:
+        match = f"meta mark {mark}" if mark else f"ip saddr {subnet}"
+        lines.append(f'    oifname "{dev}" {match} {mark_flow} accept')
+    lines += ["  }",
+              "  chain local_output { type filter hook output priority filter; policy accept;",
+              f"    {reply} oifname @mesh oifname . ip daddr @transit_src return"]
+    for dev, (local, peer) in sorted(links.items()):
+        if local and peer:
+            lines.append(f'    oifname "{dev}" ip saddr {local} ip daddr {peer} icmp type {{ echo-request, echo-reply }} return')
+    for dev, table, http in probes:
+        scope = f'oifname "{dev}" meta skuid 0 meta mark {table}'
+        if http:
+            lines.append(f"    {scope} ip daddr {S5X_DNS} udp dport 53 {mark_flow} return")
+            lines.append(f"    {scope} tcp dport 443 {mark_flow} return")
         else:
-            res["changed"] += 1
-    for iface in sorted((set(_RELAY) | _relay_existing()) - set(want)):
-        if run(["docker", "rm", "-f", _relay_cname(iface)], timeout=30).returncode == 0:
-            with contextlib.suppress(OSError):
-                os.unlink(_relay_sock(iface))
-            if _RELAY_UNITS["at"] is not None:
-                _RELAY_UNITS["at"].discard(iface)
-            _RELAY.pop(iface, None)
-    return set(want)
+            targets = ", ".join(host for host, _ in EXIT_REACH_TARGETS)
+            lines.append(f"    {scope} ip daddr {{ {targets} }} tcp dport 443 {mark_flow} return")
+    lines += ["    oifname @mesh counter drop", "  }", "}"]
+    return "\n".join(lines) + "\n"
 
 
-def _relay_supervise(want, quota_pct, res):
-    if NODE_KIND == "docker":
-        return _relay_supervise_docker(want, quota_pct, res)
-    unit_dir = UNIT_DIR_PERSIST if unit_dir_persists() else UNIT_DIR_RUNTIME
-    unit_path, unit_text = os.path.join(unit_dir, "swg-relay@.service"), _relay_unit_text()
-    slice_path, slice_text = os.path.join(unit_dir, RELAY_SLICE), _relay_slice_text(quota_pct)
-    if want and not _RELAY_CG["path"]:
-        _RELAY_CG["at"] = 0.0
-    envs = {i: (os.path.join(RELAY_ENV_DIR, i + ".env"), _relay_env_text(i, e)) for i, e in want.items()}
-    unit_changed = bool(want) and _relay_write(unit_path, unit_text, dry=True)
-    slice_changed = bool(want) and _relay_write(slice_path, slice_text, dry=True)
-    reload_needed = unit_changed or slice_changed
-    restart = {i for i, (pth, txt) in envs.items() if _relay_write(pth, txt, dry=True)}
-    if unit_changed:
-        restart |= set(want)
-    if restart and _RELAY_ARM["sig"] is not None:
-        _relay_disarm(res)
-        _RELAY_ARM["sig"] = None
-        _RELAY_ARM["why"] = "relay restarting to pick up new settings"
-        _relay_note("DISARMED", _RELAY_ARM["why"])
-    if reload_needed:
-        if slice_changed:
-            _relay_write(slice_path, slice_text)
-        if unit_changed:
-            _relay_write(unit_path, unit_text)
-        run(["systemctl", "daemon-reload"])
-    for _i, (pth, txt) in sorted(envs.items()):
-        _relay_write(pth, txt)
-    for iface in sorted(want):
-        u = _relay_unit(iface)
-        if iface in restart:
-            run(["systemctl", "restart", u])
-            res["changed"] += 1
-        elif run(["systemctl", "is-active", "--quiet", u]).returncode != 0:
-            run(["sh", "-c", sc_enable_now(u)])
-            res["changed"] += 1
-    for iface in sorted((set(_RELAY) | _relay_existing()) - set(want)):
-        run(["sh", "-c", "systemctl disable --now " + shlex.quote(_relay_unit(iface)) + " >/dev/null 2>&1"])
-        if run(["systemctl", "is-active", "--quiet", _relay_unit(iface)]).returncode != 0:
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(RELAY_ENV_DIR, iface + ".env"))
-            _RELAY_UNITS["at"].discard(iface)
-            _RELAY.pop(iface, None)
-    return set(want)
-
-
-def reconcile_relay(plan, res, sync_ok=True, links=()):
-    plan = plan or {}
-    if not _relay_capable()[0]:
-        plan = {}
-    _RELAY_ARM["booted"] = _RELAY_ARM.get("booted", False)
-    legs = plan.get("legs")
-    if legs is None:
-        legs = [dict(e, iface=i) for i, e in (plan.get("ifaces") or {}).items()]
-    want = {}
-    for e in legs:
-        e = dict(e or {})
-        if not e.get("subnet") or not e.get("iface"):
-            continue
-        e["mark"] = int(e.get("mark") or 0)
-        e["up"] = _up_mark(int(e.get("up_table") or 0)) or e["mark"]
-        e["iid"] = _relay_iid(e["iface"], e.get("peer", ""))
-        if e["iid"] in want:
-            res["errors"].append("relay %s: two legs claim the same instance" % e["iid"])
-            continue
-        want[e["iid"]] = e
-    for i, e in list(want.items()):
-        e["gw"] = (e.get("gw") or "").strip() or _iface_addr(e["iface"])
-        if not e["gw"]:
-            res["errors"].append("relay %s: no local address on the interface, cannot bind upstream" % i)
-            want.pop(i); continue
-        e["port"] = _relay_port(i, e.get("port") or 0)
-        e["mss"] = int(e.get("mss") or 0) or _relay_mss(e["gw"], e["up"])
-    if not sync_ok:
-        want = _RELAY_ARM.get("want") or {}
-    else:
-        _RELAY_ARM["want"] = want
-
-    if not want:
-        if not _RELAY_ARM.get("booted"):
-            _RELAY_ARM["booted"] = True
-            _relay_disarm()
-            _RELAY_ARM["sig"] = None
-        if _RELAY_ARM["sig"] is not None:
-            _relay_disarm(res)
-            _RELAY_ARM["sig"] = None
-            _RELAY_ARM["why"] = "off"
-        _relay_note("off", "no relay wanted")
-        _relay_supervise({}, plan.get("quota_pct") or RELAY_QUOTA_PCT, res)
-        return
-
-    if not _RELAY_ARM["booted"]:
-        _RELAY_ARM["booted"] = True
-        _relay_disarm()
-        _RELAY_ARM["sig"] = None
-    _relay_supervise(want, plan.get("quota_pct") or RELAY_QUOTA_PCT, res)
-    now = time.time()
-    cap = int(plan.get("max_conns") or 0)
-    entries, why = [], []
-    _rules = (run(["ip", "rule", "show"]).stdout or "").splitlines()
-    _unroutable = _relay_unroutable([{"iid": i, "subnet": want[i]["subnet"], "mark": want[i]["up"]}
-                               for i in sorted(want)], _rules)
-    _div = _relay_diverted()
-    for iface in sorted(want):
-        ok, reason, st = _relay_probe(iface, now, _div)
-        if ok and not links:
-            ok, reason = False, "no mesh link on this node to relay into"
-        if ok and iface in _unroutable:
-            ok, reason = False, _unroutable[iface]
-        if ok and cap and (st.get("live") or 0) >= cap:
-            ok, reason = False, "at connection cap (%d)" % cap
-        _RELAY.setdefault(iface, {})["ok"] = ok
-        _RELAY[iface]["why"] = reason
-        if ok:
-            entries.append({"subnet": want[iface]["subnet"], "port": want[iface]["port"],
-                            "iface": want[iface]["iface"], "peer": want[iface].get("peer", ""),
-                            "mark": want[iface]["mark"], "iid": iface,
-                            **({"forward_only": want[iface]["forward_only"]} if want[iface].get("forward_only") else {})})
-        elif reason:
-            why.append(iface + ": " + reason)
-
-    sig = json.dumps([entries, list(links)], sort_keys=True)
-    if not entries:
-        if _RELAY_ARM["sig"] is not None or _relay_table_live():
-            _relay_disarm(res)
-        if want:
-            _gp = sorted({want[i]["port"] for i in want})
-            _gsig = json.dumps(_gp)
-            if _gsig != _RELAY_ARM.get("guard") or not _relay_any_table():
-                _gr = run(["nft", "-f", "-"], input_text=_relay_nft([], _gp))
-                if _gr.returncode != 0:
-                    _RELAY_ARM["guard"] = None
-                    res["errors"].append("relay port guard: " + (_gr.stderr or "nft failed").strip()[:160])
+def _apply_vpn_access(node_cfg, reply=None, routed=False):
+    global _VPN_ACCESS_RULES
+    reply = reply or {}
+    managed = node_cfg.get("interfaces") or {}
+    keyless = reply.get("keyless_access") or {}
+    interface_names = set(inet_managed_ifaces(node_cfg)) | set(reply.get("desired_ifaces") or ())
+    interface_names |= set(reply.get("create") or ()) | set(keyless)
+    links = {dev: ("", "") for dev in _mesh_links(node_cfg)}
+    for dev, endpoint in (reply.get("mesh_access") or {}).items():
+        if _SRC_DEV_RE.fullmatch(dev):
+            links[dev] = tuple(str(ipaddress.IPv4Address(endpoint[k])) for k in ("local", "peer"))
+    clients = {dev for dev in interface_names - links.keys() if _SRC_DEV_RE.fullmatch(dev)}
+    desired = (reply.get("desired") or {}) if routed else {}
+    client_ips, active_links = set(), set()
+    if routed:
+        for dev in (clients | links.keys()) & managed.keys():
+            want = {p["public_key"]: _norm_allowed(p.get("allowed_ips")) for p in desired.get(dev) or ()}
+            live = current_allowed(node_cfg, dev) if want else {}
+            if dev in links:
+                if len(want) == 1 and live == want:
+                    active_links.add(dev)
                 else:
-                    _RELAY_ARM["guard"] = _gsig
-        else:
-            _RELAY_ARM["guard"] = None
-        _RELAY_ARM["sig"] = None
-        _RELAY_ARM["why"] = "; ".join(why) or "no healthy relay"
-        _relay_note("DISARMED", _RELAY_ARM["why"])
+                    links[dev] = ("", "")
+                continue
+            for key, allowed in want.items():
+                if (live or {}).get(key) != allowed:
+                    continue
+                with contextlib.suppress(ValueError):
+                    client_ips.add((dev, str(ipaddress.IPv4Address(allowed.removesuffix("/32")))))
+        for dev in clients & keyless.keys():
+            for address in keyless[dev]:
+                with contextlib.suppress(ValueError):
+                    client_ips.add((dev, str(ipaddress.IPv4Address(address.removesuffix("/32")))))
+    plan = (reply.get("cascade") or {}) if routed else {}
+    smart = (reply.get("smart") or {}) if routed else {}
+    cascade_paths = plan.get("cascade_paths")
+    origins, incoming = _cascade_path_entries(cascade_paths)
+    arrival_subnets, arrivals = _arrivals_parse(smart.get("arrivals"))
+    arrivals = [e for e in arrivals if e["action"] == "exit"]
+    arrival_tables = {e["table"] for e in arrivals}
+    for selector, default, sources in _cascade_path_choices(cascade_paths):
+        if selector in arrival_tables:
+            arrival_tables.update({default, *[target for _, _, target in sources]})
+    arrival_devs = {e["via_iface"] for e in arrivals if e["via_iface"] != CASCADE_SELECTOR_DEV}
+    arrival_devs.update(e["dev"] for e in origins if e["table"] in arrival_tables)
+    arrival_nets = [ipaddress.IPv4Network(net) for net in arrival_subnets]
+    wan = _detect_wan() if reply else ""
+    transit = {(e["iif"], e["address"], e["dev"] or _safe_wan(e.get("wan_iface"), wan))
+               for e in incoming if e["iif"] in active_links}
+    for exit_ in plan.get("exit") or ():
+        dev = exit_.get("via_iface")
+        if dev not in active_links or exit_.get("explicit"):
+            continue
+        out = {e["via_iface"] for e in plan.get("forward") or ()
+               if e.get("subnet") == exit_.get("subnet") and e.get("table") == exit_.get("table")}
+        if not out:
+            out.add(_safe_wan(exit_.get("wan_iface"), wan))
+        with contextlib.suppress(ValueError):
+            net = ipaddress.IPv4Network(exit_["subnet"], strict=False)
+            if any(net.subnet_of(arrival) for arrival in arrival_nets):
+                out.update(arrival_devs)
+            transit.update((dev, str(net), target) for target in out if _SRC_DEV_RE.fullmatch(target))
+    # A configured mesh address is reserved for link-local diagnostics, even if a legacy route includes it.
+    for dev, (_, peer) in links.items():
+        if peer:
+            reserved = ipaddress.IPv4Network(peer)
+            overlaps = {(iif, subnet, out) for iif, subnet, out in transit
+                        if iif == dev and reserved.subnet_of(ipaddress.IPv4Network(subnet))}
+            for entry in overlaps:
+                transit.remove(entry)
+                transit.update((dev, str(net), entry[2]) for net in ipaddress.IPv4Network(entry[1]).address_exclude(reserved))
+    probes = sorted({(e["dev"], e["table"], e.get("http_dns") is True)
+                     for e in origins if e.get("probe") and e["dev"] in active_links})
+    paths = {(e["dev"], "", e["table"]) for e in origins if e["dev"] in links}
+    for item in plan.get("forward") or ():
+        if item.get("via_iface") in active_links:
+            with contextlib.suppress(ValueError):
+                subnet = ipaddress.IPv4Network(item["subnet"], strict=False)
+                paths.add((item["via_iface"], str(subnet), 0))
+    for item in smart.get("entries") or ():
+        if item.get("action") == "exit" and item.get("via_iface") in links:
+            paths.add((item["via_iface"], "", int(item["table"])))
+    p2p = smart.get("p2p") or {}
+    for entry in [_p2p_entry(p2p), *_p2p_iface_entries(p2p)[0]]:
+        if entry and entry["via_iface"] in links:
+            paths.add((entry["via_iface"], "", int(entry["table"]) | P2P_BIT))
+    rules = _vpn_access_nft(clients, client_ips, links, transit, probes, active_links, sorted(paths))
+    if rules == _VPN_ACCESS_RULES and run(["nft", "list", "table", "inet", VPN_ACCESS_TABLE]).returncode == 0:
         return
-    if sig != _RELAY_ARM["sig"] or not _relay_table_live():
-        if _relay_arm(entries, res, _rules, sorted({want[i]["port"] for i in want}), links):
-            _RELAY_ARM["sig"] = sig
-            _RELAY_ARM["guard"] = None
-            _RELAY_ARM["since"] = now
-            _RELAY_ARM["why"] = "; ".join(why)
-            _relay_note("ARMED", ", ".join("%s -> :%d" % (e["iid"], e["port"]) for e in sorted(entries, key=lambda x: x["iid"]))
-                                 + ("; excluded " + "; ".join(why) if why else ""))
-        else:
-            _RELAY_ARM["sig"] = None
-            _relay_note("DISARMED", "arming failed")
+    result = run(["nft", "-f", "-"], input_text=rules)
+    if result.returncode:
+        detail = (result.stderr or "nft failed").strip().splitlines()[0]
+        raise RuntimeError("VPN access rules: " + detail)
+    _VPN_ACCESS_RULES = rules
 
 
-def _relay_quota_effective():
+def _retire_tcp_relay():
+    if run(["nft", "list", "table", "inet", "swg_relay"]).returncode == 0:
+        result = run(["nft", "delete", "table", "inet", "swg_relay"])
+        if result.returncode:
+            raise RuntimeError("could not retire the TCP Relay interception table")
+    run(["ip", "rule", "del", "fwmark", "0x9c40", "lookup", "6990", "priority", "6990"])
+    run(["ip", "route", "del", "local", "default", "dev", "lo", "table", "6990"])
     if NODE_KIND == "docker":
-        tot = 0.0; seen = False
-        for iface in sorted(_RELAY):
-            r = run(["docker", "inspect", "-f", "{{.HostConfig.NanoCpus}}", _relay_cname(iface)])
-            if r.returncode == 0 and (r.stdout or "").strip().isdigit():
-                n = int(r.stdout.strip())
-                if n > 0: tot += n / 1e9; seen = True
-        return int(round(tot * 100)) if seen else None
-    cg = _RELAY_CG["path"]
-    if not cg and time.time() - _RELAY_CG["at"] >= 60:
-        cg = (run(["systemctl", "show", "-p", "ControlGroup", "--value", RELAY_SLICE]).stdout or "").strip()
-        _RELAY_CG.update(path=cg, at=time.time())
-    if cg and not os.path.isdir("/sys/fs/cgroup" + cg) and not os.path.isdir("/sys/fs/cgroup/cpu" + cg):
-        _RELAY_CG.update(path="", at=0.0)
-        cg = ""
-    if not cg:
-        return None
-    try:
-        with open("/sys/fs/cgroup" + cg + "/cpu.max") as f:
-            q, per = f.read().split()[:2]
-        return None if q == "max" else int(round(100.0 * int(q) / int(per)))
-    except (OSError, ValueError, ZeroDivisionError, IndexError):
-        pass
-    try:
-        with open("/sys/fs/cgroup/cpu" + cg + "/cpu.cfs_quota_us") as f:
-            q = int(f.read().strip())
-        with open("/sys/fs/cgroup/cpu" + cg + "/cpu.cfs_period_us") as f:
-            per = int(f.read().strip())
-        return None if q < 0 or per <= 0 else int(round(100.0 * q / per))
-    except (OSError, ValueError, ZeroDivisionError):
-        return None
-
-
-def relay_status():
-    enforced = _relay_quota_effective()
-    cap_ok, cap_why = _relay_capable()
-    out = {"armed": _RELAY_ARM["sig"] is not None, "since": _RELAY_ARM["since"],
-           "capable": cap_ok, "cannot": cap_why,
-           "legs": True,
-           "why": _RELAY_ARM["why"], "mark": RELAY_MARK, "table": RELAY_RT,
-           "quota_pct": enforced if enforced is not None else RELAY_QUOTA_PCT, "ifaces": {}}
-    for iface, st in sorted(_RELAY.items()):
-        s = _relay_status(iface, timeout=0.5) or {}
-        out["ifaces"][iface] = {"ok": bool(st.get("ok")), "why": st.get("why", ""),
-                                "quota_pct": enforced,
-
-                                "cpu_pct": round(st["cpu"], 1) if st.get("cpu") is not None else None,
-                                "live": s.get("live"), "peak": s.get("peak"),
-                                "accepted": s.get("accepted"), "failed": s.get("failed"),
-                                "bytes_down": s.get("down"), "bytes_up": s.get("up")}
-    return out
+        instances = run(["docker", "ps", "-a", "--filter", "name=swg-relay-", "--format", "{{.Names}}"])
+        for name in (instances.stdout or "").splitlines():
+            if re.fullmatch(r"swg-relay-[A-Za-z0-9_.-]+", name):
+                result = run(["docker", "rm", "-f", name], timeout=30)
+                if result.returncode:
+                    raise RuntimeError("could not retire TCP Relay container " + name)
+    elif shutil.which("systemctl"):
+        services = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "swg-relay@*.service"])
+        for line in (services.stdout or "").splitlines():
+            name, _, _ = line.strip().partition(" ")
+            if re.fullmatch(r"swg-relay@[A-Za-z0-9_.-]+\.service", name):
+                result = run(["systemctl", "disable", "--now", name], timeout=30)
+                if result.returncode:
+                    raise RuntimeError("could not retire TCP Relay service " + name)
 
 
 def inet_managed_ifaces(node_cfg):
@@ -11697,7 +11147,7 @@ def _mesh_probe_once(iface):
 
 
 def _mesh_probe_ifaces(node_cfg):
-    links = set(_relay_links(node_cfg))
+    links = set(_mesh_links(node_cfg))
     return sorted(n for n in (node_cfg.get("interfaces") or {}) if n.startswith("swg_") or n in links)
 
 
@@ -12085,7 +11535,6 @@ def build_snapshot(node_cfg, online_max, last_samples, now=None):
             "node_ip_ifaces": list_node_ip_ifaces(_addrs), "lans": _node_lans_report(_addrs, _own_tunnel_devs(node_cfg)),
             "smartroute": smart_status(),
             **({"log": dict(_LOG_BUDGET["status"], live=1, range=1)} if _LOG_BUDGET["status"] else {}),
-            "relay": relay_status(),
             "doh_peers": dict(_DOH_SEEN),
             "ip_forward": ip_forward_health(interfaces),
             "rp_filter": {"needed": bool(_RPF["needed"]), "bad": list(_RPF["bad"])},
@@ -16143,6 +15592,9 @@ def main():
     if sys.argv[1:] == ["--restore-static-egress"]:
         _restore_static_guard()
         return
+    if sys.argv[1:] == ["--close-vpn-access"]:
+        _apply_vpn_access(json.load(open(CONFIG_PATH)))
+        return
     if sys.argv[1:] == ["--initial-awg-generation"]:
         g = awg_gen_report()
         print("3.1" if g["tools"] == "3.1" and g["module"] == "3.1" else "2.0")
@@ -16153,6 +15605,8 @@ def main():
             log_file(os.path.join(LOG_DIR_DOCKER, "swg-noded.log"), _log_docker_caps(_LOG_BUDGET["mb"]))
     _lock_state_dir()
     node_cfg = json.load(open(CONFIG_PATH))
+    _apply_vpn_access(node_cfg)
+    _retire_tcp_relay()
     panel = node_cfg.get("panel") or {}
     nd = node_cfg.get("node") or {}
     if not panel.get("url") or not panel.get("token"):
@@ -16174,6 +15628,7 @@ def main():
         _restart_dropins()
     last_samples = {}
     last_route_sig = None; last_route_t = 0.0
+    last_access_sig = None
     last_desired_sig = None
     last_verify_t = time.time()
     PANEL_IP_FILE = os.path.join(STATE_DIR, "panel-ip")
@@ -16198,7 +15653,6 @@ def main():
         _cap_serverlogs()
         with contextlib.suppress(Exception):
             _log_follow(node_cfg)
-        _relay_plan, _relay_sync_ok = None, False
         if t0 - last_verify_t >= VERIFY_EVERY_S:
             _force_reverify(); last_route_sig = None
             last_verify_t = t0
@@ -16225,12 +15679,20 @@ def main():
                         else:
                             os.unlink(PANEL_IP_FILE)
             if status == 200 and isinstance(reply.get("desired"), dict):
+                if not isinstance(reply.get("mesh_access"), dict):
+                    raise RuntimeError("update the panel to supply VPN access rules")
+                access_sig = json.dumps([reply.get(k) for k in ("desired", "desired_ifaces", "mesh_access", "keyless_access", "create",
+                                         "cascade", "smart", "node_egress", "restart", "iface_stop", "iface_start")],
+                                        sort_keys=True)
+
+                def close_access():
+                    nonlocal last_access_sig
+                    _apply_vpn_access(node_cfg, reply)
+                    last_access_sig = None
+
+                if last_access_sig != access_sig:
+                    close_access()
                 _prepare_static_guard(reply.get("cascade"), node_cfg)
-                _relay_plan, _relay_sync_ok = reply.get("relay"), True
-                if NODE_KIND == "docker":
-                    with contextlib.suppress(OSError):
-                        with open("/run/swg-node-sync", "w"):
-                            pass
                 with contextlib.suppress(Exception):
                     live_logs_take(reply.get("logs"), url, panel, node_cfg)
                 with contextlib.suppress(Exception):
@@ -16299,10 +15761,10 @@ def main():
                     eg = reconcile_egress(node_cfg, reply.get("desired_ifaces") or {}, _def_egress)
                     nr = {"changed": 0, "errors": []}
                     reconcile_lan_block(reply.get("lan_share") is False, nr, owned=_own_tunnel_devs(node_cfg),
-                                        mesh=_relay_links(node_cfg))
+                                        mesh=_mesh_links(node_cfg))
                     dev_reach_verify(nr)
                     cas = reconcile_cascade(node_cfg, reply.get("cascade"), reply.get("smart"), _def_egress,
-                                            panel_conn=panel, panel_cfg=reply.get("panel"))
+                                            panel_conn=panel, panel_cfg=reply.get("panel"), close_access=close_access)
                     with contextlib.suppress(Exception):
                         reconcile_inet_chain(node_cfg, {e.get("dev") for e in _dxl})
                     last_route_sig = _route_sig if not cas["errors"] else None
@@ -16311,6 +15773,15 @@ def main():
                 else:
                     eg = {"changed": 0, "errors": []}; cas = {"changed": 0, "errors": []}
                     nr = {"changed": 0, "errors": []}
+                if cas.get("access_ready", not cas["errors"]):
+                    _apply_vpn_access(node_cfg, reply, routed=True)
+                    last_access_sig = access_sig
+                    if NODE_KIND == "docker":
+                        with contextlib.suppress(OSError):
+                            with open("/run/swg-node-sync", "w"):
+                                pass
+                else:
+                    close_access()
                 _cascade_probe_tick()
                 for blk in (cr, dl, rs, sp, sa, ik):
                     for e in blk["errors"]:
@@ -16366,17 +15837,6 @@ def main():
                 log(LOG_ERR, f"sync HTTP {status}: {reply.get('error')}")
         except Exception as e:
             log(LOG_ERR, 'loop error: %s', e)
-        try:
-            _rr = {"changed": 0, "errors": []}
-            reconcile_relay(_relay_plan, _rr, _relay_sync_ok, _relay_links(node_cfg))
-            for _e in _rr["errors"]:
-                log(LOG_ERR, "relay: " + _e)
-        except Exception as _e:
-            log(LOG_ERR, 'relay: watchdog failed, disarming: %s', _e)
-            with contextlib.suppress(Exception):
-                _relay_disarm()
-                _RELAY_ARM["sig"] = None
-                _RELAY_ARM["why"] = "watchdog error: %s" % _e
         with _TURN_JOBS_LOCK:
             _busy = bool(_TURN_JOBS)
         _iv = 1.0 if _busy else interval

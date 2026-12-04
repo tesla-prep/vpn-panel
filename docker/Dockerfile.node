@@ -23,9 +23,8 @@ WORKDIR /opt
 COPY src/swg-agent /opt/swg-agent/swg-agent
 COPY src/swg-noded /opt/swg-noded/swg-noded
 COPY src/swg-sni /opt/swg-noded/swg-sni
-COPY src/swg-relay /opt/swg-noded/swg-relay
 COPY VERSION /opt/swg-noded/VERSION
 COPY docker/node-entrypoint.sh /node-entrypoint.sh
-RUN chmod +x /opt/swg-agent/swg-agent /opt/swg-noded/swg-noded /opt/swg-noded/swg-sni /opt/swg-noded/swg-relay /node-entrypoint.sh /usr/bin/awg /usr/bin/awg-quick
+RUN chmod +x /opt/swg-agent/swg-agent /opt/swg-noded/swg-noded /opt/swg-noded/swg-sni /node-entrypoint.sh /usr/bin/awg /usr/bin/awg-quick
 
 ENTRYPOINT ["/node-entrypoint.sh"]

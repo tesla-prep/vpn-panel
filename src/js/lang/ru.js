@@ -1141,8 +1141,8 @@ export const STR = {
     "Всё, включая каждый проход маршрутизации и каждый сайт, который открывают ваши пользователи.",
   "swg's own logs are deleted, and nothing more is kept in them. A server's system journal keeps what it already holds — the kernel's P2P guard lines, with users' addresses, among them.":
     "Собственные логи swg удаляются, и больше в них ничего не сохраняется. Системный журнал сервера хранит то, что в нём уже есть, — в том числе строки защиты от P2P из ядра с адресами пользователей.",
-  "On bare metal, a turn proxy, relay or WDTT / csqtt server not restarted since the update still writes there.":
-    "На железе turn-прокси, ретранслятор или сервер WDTT / csqtt, не перезапущенный после обновления, продолжает писать туда.",
+  "On bare metal, a turn proxy or WDTT / csqtt server not restarted since the update still writes there.":
+    "На железе turn-прокси или сервер WDTT / csqtt, не перезапущенный после обновления, продолжает писать туда.",
   "In Docker, each container's own log keeps its lines until the container is recreated; a turn container started before Off goes on logging until its next start.":
     "В Docker собственный лог каждого контейнера хранит свои строки, пока контейнер не пересоздадут; turn-контейнер, запущенный до «Выкл», продолжает писать лог до следующего запуска.",
   "On NixOS, a node's container logs to the host's system journal, which keeps those lines; a turn container started before Off goes on logging until its next start.":
@@ -1194,8 +1194,8 @@ export const STR = {
   "The root helper applies it within 10 seconds.": "Root-помощник применит его в течение 10 секунд.",
   "Applies on the node's next sync.": "Применится при следующей синхронизации.",
   "Applied": "Применён",
-  "Relays, turn proxies and WDTT / csqtt servers join the budget the next time they restart.":
-    "Ретрансляторы, turn-прокси и серверы WDTT / csqtt войдут в лимит при своём следующем перезапуске.",
+  "Turn proxies and WDTT / csqtt servers join the budget the next time they restart.":
+    "Turn-прокси и серверы WDTT / csqtt войдут в лимит при своём следующем перезапуске.",
   "Kernel messages (the P2P guard, network devices) and WireGuard interfaces' own start and stop lines stay in the system journal, outside the budget.":
     "Сообщения ядра (защита от P2P, сетевые устройства) и строки запуска и остановки интерфейсов WireGuard остаются в системном журнале, вне лимита.",
   "In docker the budget holds swg's own log files and the containers a node launches; each container's own docker log (10 MB × 3) is not counted.":
@@ -1207,7 +1207,6 @@ export const STR = {
   "Servers": "Серверы",
   "Panel and {n}": "Панель и {n}",
   "Node service": "Служба ноды",
-  "Relays": "Релеи",
   "Firewall and kernel": "Фаервол и ядро",
   "Root helper": "Root-помощник",
   "Updates": "Обновления",
@@ -2475,7 +2474,6 @@ export const STR = {
   "Choose a valid IPv4 address on the final node.": "Укажите корректный IPv4-адрес конечной ноды.",
   "The saved WAN interface belongs to a different exit node.": "Сохранённый интерфейс WAN относится к другой выходной ноде.",
   "The address applies to direct internet access on the last node of the primary chain.": "Адрес используется для прямого выхода с последней ноды основной цепочки.",
-  "TCP Relay has no compatible route on this link.": "На этом линке нет маршрута для TCP Relay.",
   "To send all traffic from an interface through this node, choose *Everything else → Through nodes* in the interface rules and add *{node}* to the primary chain.":
     "Чтобы направить весь трафик интерфейса через эту ноду, выберите в правилах интерфейса *Всё остальное → Через ноды* и добавьте *{node}* в основную цепочку.",
   "A cascade node no longer exists.": "Одна из нод цепочки больше не существует.",
@@ -6022,9 +6020,6 @@ export const STR = {
   "not a sealed key": "не запечатанный ключ",
   "paste the target panel's transfer token (or its enrolment command)": "вставьте токен переноса целевой панели (или её команду подключения)",
   "pool must be a list": "пул должен быть списком",
-  "relay_mode must be {v1} or {v2}": "relay_mode должен быть {v1} или {v2}",
-  "relay_quota_pct must be a whole number of percent": "relay_quota_pct должен быть целым числом процентов",
-  "relay_quota_pct must be between {v1} and {v2}": "relay_quota_pct должен быть от {v1} до {v2}",
   "role must be primary, backup, or empty": "role должен быть primary, backup или пустым",
   "that enrolment command carries no -key and -host pair — copy the whole line. Simpler: paste the other panel's Transfer token instead.": "в этой команде подключения нет пары -key и -host — скопируйте строку целиком. Проще: вставьте токен переноса с другой панели.",
   "that is neither a transfer token nor an enrolment command. On the other panel: Nodes -> Add node, and copy the Transfer token it shows.": "это не токен переноса и не команда подключения. На другой панели: Ноды → Добавить ноду, и скопируйте показанный токен переноса.",

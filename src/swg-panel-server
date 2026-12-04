@@ -3187,7 +3187,7 @@ LIVE_FIELDS = "MESSAGE,PRIORITY,_SYSTEMD_UNIT,UNIT,SYSLOG_IDENTIFIER,_TRANSPORT,
 _LIVE_UNIT_SRC = {"swg-panel-server": "panel", "swg-sub": "sub", "swg-netctl": "netctl", "swg-update": "update"}
 _LIVE_PANEL_KINDS = ("panel", "sub", "netctl", "update")
 LIVE_MESH_PRE = "swg_"
-_LIVE_UNIT_PRE = (("swg-relay@", "relay:"), ("vk-turn-proxy-", "turn:"), ("swg-wdtt-", "turn:"), ("swg-csqtt-", "turn:"),
+_LIVE_UNIT_PRE = (("vk-turn-proxy-", "turn:"), ("swg-wdtt-", "turn:"), ("swg-csqtt-", "turn:"),
                   ("wg-quick@", "iface:"), ("awg-quick@", "iface:"))
 _LIVE_OURS = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z ([EWNID]) ?")
 _LIVE_SYSLOG = re.compile(r"^([A-Z][a-z]{2}) +(\d+) (\d\d):(\d\d):(\d\d) (?:[\w.-]+\[\d+\]: )?")
@@ -4566,8 +4566,8 @@ def desired_for_node(roster, node_id):
     for p in (roster.get("peers") or {}).values():
         if not isinstance(p, dict):
             continue
-        u = users.get(p.get("user_id")) or {}
-        if access_cut(p, u):
+        u = users.get(p.get("user_id"))
+        if not isinstance(u, dict) or access_cut(p, u):
             continue
         uname = u.get("name", "")
         name = " · ".join(x for x in (uname, p.get("title", "")) if x)
@@ -4588,6 +4588,32 @@ def desired_for_node(roster, node_id):
                 "name": name,
             })
     return out
+
+
+def keyless_access_for_node(roster, node, node_id, snapshot):
+    allowed = {}
+    for kind in ("wdtt", "csqtt"):
+        for iface, instance in (node.get(kind) or {}).items():
+            allowed[iface] = set()
+            if kind == "wdtt" and instance.get("raw_iface"):
+                allowed[instance["raw_iface"]] = set()
+    if not allowed:
+        return {}
+    users = roster.get("users") or {}
+    index = _keyless_index(snapshot)
+    for peer in (roster.get("peers") or {}).values():
+        if not isinstance(peer, dict):
+            continue
+        user = users.get(peer.get("user_id"))
+        if not isinstance(user, dict) or access_cut(peer, user):
+            continue
+        for target in peer.get("targets") or ():
+            if target.get("node") == node_id and _is_self_contained_target(target):
+                sources, _ = keyless_sources(peer, target, index)
+                for iface, address in sources:
+                    if iface in allowed:
+                        allowed[iface].add(address)
+    return {iface: sorted(addresses) for iface, addresses in allowed.items()}
 
 
 P2P_PORT_POOL = (20000, 29999)
@@ -5457,7 +5483,6 @@ def apply_iface_meta(node_cfg, interfaces, ivk_pub="", vault_restore_ok=False):
         _lr = ((node_cfg.get("links") or {}).get(ifc["link_node"]) or {}) if ifc["link_node"] else {}
         ifc["dial_src"] = _lr.get("dial_src") or ""
         ifc["dial_endpoint"] = _lr.get("dial_endpoint") or ""
-        ifc["relay"] = _lr.get("relay") or {}
         _ukb = ov.get("key_blob") or {}
         if (ivk_pub and _ukb.get("ct") and not ov.get("system")
                 and _ukb.get("pub") == (ov.get("public_key") or "") and _ukb.get("vault") != ivk_pub):
@@ -6211,7 +6236,7 @@ def turn_awg3_target(deps, nodes, nid, fork, connect):
 
 
 MESH_AWG_GENS = ("2.0", "3.1", "wg")
-MESH_LINK_KEEP = ("relay", "dial_endpoint", "dial_src")
+MESH_LINK_KEEP = ("dial_endpoint", "dial_src")
 
 
 def mesh_gen_of(deps):
@@ -6273,10 +6298,7 @@ def mesh_link_extras(lr):
     lr = lr if isinstance(lr, dict) else {}
     kv = {}
     for k in MESH_LINK_KEEP:
-        if k == "relay":
-            if isinstance(lr.get("relay"), dict) and lr["relay"].get("mode") == "relay":
-                kv["relay"] = lr["relay"]
-        elif str(lr.get(k) or "").strip():
+        if str(lr.get(k) or "").strip():
             kv[k] = str(lr[k]).strip()
     return kv
 
@@ -9655,7 +9677,7 @@ _SNAP_SHAPE = {
     **dict.fromkeys(("iface_drops", "mesh_health"), (dict, dict)),
     "endpoint_host": (str, None),
     "udp_listen": (list, int),
-    **dict.fromkeys(("cascade_paths", "iface_key_sealed", "ip_forward", "relay", "rp_filter", "static_egress", "wdtt_key_sealed"), (dict, None)),
+    **dict.fromkeys(("cascade_paths", "iface_key_sealed", "ip_forward", "rp_filter", "static_egress", "wdtt_key_sealed"), (dict, None)),
 }
 _SNAP_SAID = set()
 
@@ -11554,10 +11576,6 @@ def migrate_legacy_egress(deps):
     paths = {_cascade_identity(nid, path): path["address"]
              for nid, _, path in _configured_cascades(nodes)}
 
-    def uses_relay(nid, peer):
-        link = (nodes[nid].get("links") or {}).get(peer) or {}
-        return (link.get("relay") or {}).get("mode") == "relay"
-
     def convert(nid, rule, pins):
         nonlocal nodes_changed
         if not isinstance(rule, dict) or rule.get("action") != "exit":
@@ -11566,9 +11584,6 @@ def migrate_legacy_egress(deps):
         if old.get("pool") or old.get("profile"):
             return
         hops = old.get("nodes") or ([rule["node"]] if rule.get("node") else [])
-        # TCP relay legs use the old route's mark and cannot select a cascade per device.
-        if not old and hops and uses_relay(nid, hops[0]):
-            return
         proxy = old.get("socks5")
         path = {"nodes": hops}
         if proxy and hops and (hops[-1], proxy) in migrated:
@@ -11590,6 +11605,11 @@ def migrate_legacy_egress(deps):
         return {nid: {"egress_ip": ip} for nid, ip in (record.get(key) or {}).items()}
 
     for nid, node in nodes.items():
+        if node.pop("relay", None) is not None:
+            nodes_changed = True
+        for link in (node.get("links") or {}).values():
+            if isinstance(link, dict) and link.pop("relay", None) is not None:
+                nodes_changed = True
         default_pins = address_pins(node, "default_routing_exit_ips")
         for rule in node.get("default_routing") or ():
             convert(nid, rule, default_pins)
@@ -11598,8 +11618,6 @@ def migrate_legacy_egress(deps):
                 if not isinstance(ov, dict) or ov.get("system"):
                     continue
                 if ov.get("egress_mode") == "forward":
-                    if uses_relay(nid, ov.get("egress_node")):
-                        continue
                     target = ov.pop("egress_node", None)
                     pins = {target: {k: ov.pop(k, "") for k in ("egress_ip", "wan_iface")}}
                     ov["egress_mode"] = "smart"
@@ -12348,130 +12366,6 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
         if sn.get("_clash"):
             sn["_clash"] = sorted(sn["_clash"].values(), key=lambda e: (e["iface"], e["node"]))
     return plans
-
-
-RELAY_QUOTA_DEFAULT = 50
-RELAY_QUOTA_MAX = 90
-
-
-RELAY_PORT_BASE = 5590
-RELAY_PORT_SPAN = 300
-
-
-def _relay_iid(iface, peer=""):
-    peer = (peer or "").strip()
-    return iface + ("." + peer if peer else "")
-
-
-def _relay_port_hash(iid):
-    return RELAY_PORT_BASE + (int(hashlib.sha256(iid.encode()).hexdigest()[:4], 16) % RELAY_PORT_SPAN)
-
-
-def _relay_ports(marks):
-    out, taken = {}, set()
-    for iid in sorted(marks, key=lambda i: (bool(marks[i]), i)):
-        h = _relay_port_hash(iid)
-        for k in range(RELAY_PORT_SPAN):
-            q = RELAY_PORT_BASE + ((h - RELAY_PORT_BASE + k) % RELAY_PORT_SPAN)
-            if q not in taken:
-                taken.add(q)
-                out[iid] = q
-                break
-    return out
-
-
-def _relay_ineligible(ov, mark=0, up_table=0):
-    if mark and not (SWG_RT_BASE <= mark <= SWG_RT_MAX):
-        return "its routing table (%d) is outside the %d-%d band" % (mark, SWG_RT_BASE, SWG_RT_MAX)
-    if up_table and not (SWG_RT_BASE <= up_table <= SWG_RT_MAX):
-        return "its upstream table (%d) is outside the %d-%d band" % (up_table, SWG_RT_BASE, SWG_RT_MAX)
-    return ""
-
-
-def relay_eligibility(node_cfg, snaps, nid, legs=()):
-    _rs = ((snaps.get(nid) or {}).get("relay") or {})
-    container_bar = "" if _rs.get("capable", True) else (_rs.get("cannot") or "this node cannot run the relay")
-    by_subnet, by_fwd = {}, {}
-    for lg in (legs or ()):
-        if (lg.get("mode") or "smart") == "forward":
-            by_fwd[(lg.get("subnet") or "", lg.get("peer") or "")] = lg
-        else:
-            by_subnet.setdefault(lg.get("subnet") or "", []).append(lg)
-    out = {}
-    for iface, ov in ((node_cfg or {}).get("ifaces") or {}).items():
-        ov = ov or {}
-        mode = ov.get("egress_mode")
-        if ov.get("system") or mode not in ("forward", "smart"):
-            continue
-        subnet = _iface_subnet_from_snap(snaps, nid, iface)
-        if not subnet:
-            continue
-        if mode == "forward":
-            peer = (ov.get("egress_node") or "").strip()
-            if not peer:
-                continue
-            _u = int((by_fwd.get((subnet, peer)) or {}).get("mark") or 0)
-            out[_relay_iid(iface, "")] = {"iface": iface, "peer": "", "via": peer, "subnet": subnet,
-                                          "mark": 0, "up_table": _u,
-                                          "why": container_bar or _relay_ineligible(ov, 0, _u)}
-        elif mode == "smart":
-            for lg in sorted(by_subnet.get(subnet) or (), key=lambda x: str(x.get("peer") or "")):
-                _mk = int(lg.get("mark") or 0)
-                out[_relay_iid(iface, lg["peer"])] = {
-                    "iface": iface, "peer": lg["peer"], "via": lg["peer"], "subnet": subnet, "mark": _mk,
-                    "up_table": _mk, "why": container_bar or _relay_ineligible(ov, _mk, _mk)}
-    return out
-
-
-def relay_plan(nodes, plans, nid, snaps):
-    node = nodes.get(nid) or {}
-    on = {}
-    for peer, lr in (node.get("links") or {}).items():
-        r = ((lr or {}).get("relay") or {})
-        if (r.get("mode") or "forward") == "relay" and (lr or {}).get("iface"):
-            on[peer] = r
-    if not on:
-        return {}
-    want = {}
-    _legs = ((plans or {}).get(nid) or {}).get("_legs") or ()
-    forward_only = ((plans or {}).get(nid) or {}).get("_static_forward") or ()
-    for iid, e in sorted(relay_eligibility(node, snaps, nid, _legs).items()):
-        r = on.get(e["via"])
-        if r is None:
-            continue
-        if e["why"]:
-            continue
-        if forward_only:
-            net = ipaddress.ip_network(e["subnet"], strict=False)
-            sources = sorted(s for s in forward_only if ipaddress.IPv4Interface(s).ip in net)
-            if sources:
-                if not static_exit_supported(snaps.get(nid)):
-                    continue
-                e = dict(e, forward_only=sources)
-        want[iid] = (e, r)
-    ports = _relay_ports({i: e["mark"] for i, (e, _r) in want.items()})
-    legs = []
-    for iid in sorted(want):
-        e, r = want[iid]
-        if iid not in ports:
-            continue
-
-        legs.append({"iface": e["iface"], "peer": e["peer"], "subnet": e["subnet"],
-                     "mark": e["mark"], "up_table": e.get("up_table") or 0, "port": ports[iid],
-                     "cc_cli": (r.get("cc_cli") or "").strip(),
-                     "cc_up": (r.get("cc_up") or "").strip(),
-                     **({"forward_only": e["forward_only"]} if e.get("forward_only") else {})})
-    if not legs:
-        return {"legs": [], "ifaces": {}}
-    q = int(((node.get("relay") or {}).get("quota_pct")) or RELAY_QUOTA_DEFAULT)
-    _reads_legs = bool(((snaps.get(nid) or {}).get("relay") or {}).get("legs"))
-    return {"legs": legs,
-            **({} if _reads_legs else
-               {"ifaces": {l["iface"]: {"subnet": l["subnet"], "port": l["port"],
-                                        "cc_cli": l["cc_cli"], "cc_up": l["cc_up"]}
-                           for l in legs if not l["mark"]}}),
-            "quota_pct": max(5, min(RELAY_QUOTA_MAX, q)),
-            "max_conns": int(((node.get("relay") or {}).get("max_conns")) or 0)}
 
 
 def mesh_unlink_node(nodes, nid):
@@ -14617,9 +14511,6 @@ def api(method, path, qs, body, deps):
 
                         "routing_mode": c.get("routing_mode") or "kernel",
                         "dns_upstream": c.get("dns_upstream") or [],
-                        "relay": {"quota_pct": int((c.get("relay") or {}).get("quota_pct") or RELAY_QUOTA_DEFAULT),
-                                  "eligibility": relay_eligibility(c, deps.get("node_snaps") or {}, nid,
-                                                                   (deps.get("cas_legs") or {}).get(nid) or ())},
                         "ip_learning": c.get("ip_learning", True),
                         "log_mb": log_mb(c.get("log_mb")),
                         "log": snap.get("log") if isinstance(snap.get("log"), dict) else None,
@@ -17300,25 +17191,6 @@ def api(method, path, qs, body, deps):
                     except ValueError:
                         return 400, {"ok": False, **perr("{v1} must be a valid IPv4 address (or blank)", v1=key), "code": "bad_request"}
                 nodes[nid]["links"][peer][key] = v
-        if "relay_mode" in body:
-            m = (body.get("relay_mode") or "forward").strip()
-            if m not in ("forward", "relay"):
-                return 400, {"ok": False, **perr("relay_mode must be {v1} or {v2}", v1="forward", v2="relay"), "code": "bad_request"}
-            nodes[nid]["links"][peer].setdefault("relay", {})["mode"] = m
-        for _cck in ("cc_cli", "cc_up"):
-            if "relay_" + _cck in body:
-                v = (body.get("relay_" + _cck) or "").strip().lower()
-                if v and v not in ("cubic", "bbr", "reno"):
-                    return 400, {"ok": False, **perr("unknown congestion control {v1}", v1=v), "code": "bad_request"}
-                nodes[nid]["links"][peer].setdefault("relay", {})[_cck] = v
-        if "relay_quota_pct" in body:
-            try:
-                q = int(body.get("relay_quota_pct"))
-            except (TypeError, ValueError):
-                return 400, {"ok": False, **perr("relay_quota_pct must be a whole number of percent"), "code": "bad_request"}
-            if not (5 <= q <= RELAY_QUOTA_MAX):
-                return 400, {"ok": False, **perr("relay_quota_pct must be between {v1} and {v2}", v1="5", v2=str(RELAY_QUOTA_MAX)), "code": "bad_request"}
-            nodes[nid].setdefault("relay", {})["quota_pct"] = q
         _g0, _t0 = mesh_link_override(nodes, nid, peer), mesh_template_clean(mesh_link_awg_set(nodes, nid, peer))[0] or {}
         _g1, _t1 = _g0, _t0
         if "mesh_awg_gen" in body:
@@ -17363,10 +17235,7 @@ def api(method, path, qs, body, deps):
                                           "mesh_awg_gen": mesh_link_override(nodes, nid, peer),
                                           "mesh_awg": mesh_link_awg_set(nodes, nid, peer),
                                           "dial_src": _lr.get("dial_src", ""),
-                                          "dial_endpoint": _lr.get("dial_endpoint", ""),
-                                          "relay": _lr.get("relay") or {},
-                                          "relay_quota_pct": (nodes[nid].get("relay") or {}).get("quota_pct")
-                                                             or RELAY_QUOTA_DEFAULT}}
+                                          "dial_endpoint": _lr.get("dial_endpoint", "")}}
 
     if method == "POST" and path == "/api/order":
         kind = (body.get("kind") or "").strip()
@@ -19417,6 +19286,11 @@ class Handler(BaseHTTPRequestHandler):
         for _ifn, _mpeers in desired_mesh_for_node(nodes, nid, mesh_cfg(Handler.deps)["keepalive"],
                                                     my_plan.get("allowed"), Handler.deps.get("node_snaps")).items():
             desired.setdefault(_ifn, []).extend(_mpeers)
+        mesh_access = {
+            lr["iface"]: {"local": lr["address"], "peer": lr["peer_address"]}
+            for lr in (node.get("links") or {}).values()
+            if all(lr.get(k) for k in ("iface", "address", "peer_address"))
+        }
         snap_ifs = snap.get("interfaces") or {}
         ifaces_dirty = False
         desired_ifaces = {}
@@ -19852,6 +19726,8 @@ class Handler(BaseHTTPRequestHandler):
             _rl = _remove.setdefault(_ifn, [])
             _rl.extend(_pk for _pk in _pks if _pk not in _rl)
         return (200, {"desired": desired, "desired_ifaces": desired_ifaces,
+                                "mesh_access": mesh_access,
+                                "keyless_access": keyless_access_for_node(roster, node, nid, snap),
                                 "owned_ifaces": owned_ifaces,
                                 **({} if lan_open(node, Handler.deps.get("panel_settings")) else {"lan_share": False}),
                                 **({"logs": _live} if _live else {}),
@@ -19889,7 +19765,6 @@ class Handler(BaseHTTPRequestHandler):
                                           if isinstance(x, dict) and x.get("provider") in PROXY_KINDS
                                           and not exit_kind_refusal(snap, x["provider"])],
                                 **({"exit_test": _xtest} if _xtest else {}),
-                                "relay": relay_plan(nodes, cas_plans, nid, Handler.deps.get("node_snaps") or {}),
                                 "smart": {"entries": my_plan.get("smart") or [],
                                           **({"srcs": my_plan["srcs"]} if my_plan.get("srcs") else {}),
                                           **({"arrivals": my_plan["arrivals"]} if my_plan.get("arrivals") else {}),

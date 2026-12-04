@@ -1618,7 +1618,7 @@ export function logBudgetState(r) {
 }
 export const logOffHint = ({ bare, docker, nixos }) => [
   T("swg's own logs are deleted, and nothing more is kept in them. A server's system journal keeps what it already holds — the kernel's P2P guard lines, with users' addresses, among them."),
-  bare ? T("On bare metal, a turn proxy, relay or WDTT / csqtt server not restarted since the update still writes there.") : "",
+  bare ? T("On bare metal, a turn proxy or WDTT / csqtt server not restarted since the update still writes there.") : "",
   docker ? T("In Docker, each container's own log keeps its lines until the container is recreated; a turn container started before Off goes on logging until its next start.") : "",
   nixos ? T("On NixOS, a node's container logs to the host's system journal, which keeps those lines; a turn container started before Off goes on logging until its next start.") : "",
   T("Failure details go blank: when something breaks, the panel can't say why."),
@@ -1665,7 +1665,7 @@ function LogBudgetTable({ rows, onMb }) {
       ${!shown.length ? html`<div class="hint">${T("No server matches “{q}”.", { q })}</div>` : null}
     </div>
     <${ListPager} page=${pg} setPage=${setPage} total=${shown.length}/>
-    <div class="hint" style="margin-top:12px">${T("Relays, turn proxies and WDTT / csqtt servers join the budget the next time they restart.")}</div>
+    <div class="hint" style="margin-top:12px">${T("Turn proxies and WDTT / csqtt servers join the budget the next time they restart.")}</div>
     <div class="hint" style="margin-top:6px">${T("Kernel messages (the P2P guard, network devices) and WireGuard interfaces' own start and stop lines stay in the system journal, outside the budget.")}</div>
     ${anyDocker ? html`<div class="hint" style="margin-top:6px">${T("In docker the budget holds swg's own log files and the containers a node launches; each container's own docker log (10 MB × 3) is not counted.")}</div>` : null}
   </div>`;

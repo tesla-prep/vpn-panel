@@ -2831,18 +2831,6 @@ a.tg:hover{filter:brightness(1.25)}
 .dpsw button:hover:not(.on):not(:disabled){color:var(--ink-2)}
 .dpsw button:disabled{opacity:.42;cursor:not-allowed}
 .dpsw button.on{background:color-mix(in srgb,var(--brand) 20%,transparent);color:var(--brand)}
-.dpsw button.on.sw-relay{background:color-mix(in srgb,var(--relay) 28%,transparent);color:var(--relay-2);
-  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--relay) 50%,transparent)}
-.dp-cpu input::-webkit-outer-spin-button,.dp-cpu input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.dp-cpu input{-moz-appearance:textfield;appearance:textfield}
-.dp-sec{border-top:1px solid var(--line);margin:18px 0 0;padding-top:13px}
-.dp-sec .dp-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:0 0 9px}
-.dp-sec .dp-l{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);white-space:nowrap}
-.dp-cpu{display:flex;align-items:center;gap:9px;margin-left:6px}
-.dp-cpu input{width:78px;text-align:right;padding:5px 9px}
-.dp-cpu>span.u{color:var(--faint);font-size:12.5px}
-.dp-why{margin:0 0 2px}
-.dp-why + .dp-why{margin-top:7px}
 .subaddr{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card-2,rgba(127,127,127,.05))}
 .subaddr-row{display:flex;gap:12px;align-items:baseline}
 .subaddr-k{flex:0 0 96px;color:var(--muted);font-size:12.5px}

@@ -51,6 +51,7 @@ Path(os.environ["SWG_AGENT_CONFIG"]).write_text(json.dumps({
 }), encoding="utf-8")
 PY
 
+/opt/swg-noded/swg-noded --close-vpn-access
 /opt/swg-noded/swg-noded --restore-static-egress
 
 MANAGED=$(python3 -c 'import json, os; print(" ".join(json.load(open(os.environ["SWG_AGENT_CONFIG"]))["interfaces"]))')

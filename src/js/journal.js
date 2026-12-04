@@ -51,7 +51,7 @@ const nodesOf = () => { const have = new Set((Store.nodes || []).map(n => n.id))
 const srcOf = () => LV.src || facetDefaults().src;
 const SRC_MAX = 64;
 
-export const NODE_SOURCES = ["noded", "dns", "sni", "relay:*", "mesh:*", "turn:*", "iface:*", "p2p"];
+export const NODE_SOURCES = ["noded", "dns", "sni", "mesh:*", "turn:*", "iface:*", "p2p"];
 export const TURN_SOURCES = ["turn:*"];
 export function openLogs({ nodes, src } = {}) {
   if (!_own) _own = { nodes: LV.nodes, src: LV.src };
@@ -130,7 +130,7 @@ function sourceListsMemo(nodeIds) {
 }
 function sourceLists(nodeIds) {
   const st = Store.stats || {}, nodes = nodeIds.filter(id => id !== LOG_PANEL);
-  const relay = new Set(), ifc = new Set(), mesh = new Map(), turn = { vk: new Set(), wdtt: new Set(), csqtt: new Set() };
+  const ifc = new Set(), mesh = new Map(), turn = { vk: new Set(), wdtt: new Set(), csqtt: new Set() };
   for (const id of nodes) {
     const s = st[id] || {};
     for (const n of new Set([...Object.keys(s.interfaces || {}), ...Store.ifacesOf(id)])) {
@@ -140,7 +140,6 @@ function sourceLists(nodeIds) {
         if (!mesh.has(n)) mesh.set(n, pair ? pair.join(" ↔ ") : n);
       } else ifc.add(n);
     }
-    for (const n of Object.keys((s.relay || {}).ifaces || {})) relay.add(n);
     for (const t of s.turn_proxies || []) if (t && t.service) turn.vk.add(String(t.service).replace(/^vk-turn-proxy-/, ""));
     for (const w of s.wdtt || []) if (w && w.iface) turn.wdtt.add(w.iface);
     for (const c of s.csqtt || []) if (c && c.iface) turn.csqtt.add(c.iface);
@@ -153,7 +152,6 @@ function sourceLists(nodeIds) {
     out.node = { label: T("Nodes"), groups: [
       { id: "svc", label: T("Node service"), items: [one("noded")] },
       { id: "routing", label: T("Routing"), items: [one("dns"), one("sni")] },
-      { id: "relay", label: T("Relays"), wild: "relay:*", items: items("relay", relay) },
       { id: "mesh", label: T("Mesh links"), wild: "mesh:*", items: [...mesh].sort((a, b) => a[1].localeCompare(b[1])).map(([n, l]) => ({ id: "mesh:" + n, label: l, hint: l === n ? "" : n })) },
       { id: "fw", label: T("Firewall and kernel"), items: [one("p2p"), { id: "kernel", label: srcLabel("kernel"), hint: T("the whole kernel log") }] },
     ] };

@@ -833,11 +833,6 @@ export function ConnectionEditSheet({ node, iface }) {
   const prec = (Store.nodes || []).find(n => n.id === peer) || {};
   const [dialSrc, setDialSrc] = useState(meta.dial_src || "");
   const [dialEp, setDialEp] = useState(meta.dial_endpoint || "");
-  const relayOn0 = ((meta.relay || {}).mode || "forward") === "relay";
-  const quota0 = String(((nrec.relay || {}).quota_pct) || 50);
-  const [relayPick, setRelayPick] = useState(null);
-  const [quotaPick, setQuotaPick] = useState(null);
-  const relayOn = relayPick === null ? relayOn0 : relayPick;
   const typeSet0 = ((nrec.mesh_peers || []).find(p => p.peer === peer) || {}).type_set || "";
   const [typePick, setTypePick] = useState(null);
   const typeSet = typePick === null ? typeSet0 : typePick;
@@ -850,8 +845,6 @@ export function ConnectionEditSheet({ node, iface }) {
   const relink = typeSet !== typeSet0 || awgChanged;
   const live = meta.awg_params || {};
   const ph3 = (() => { const h = mesh3Hints(true); return Object.fromEntries(AWG3_EDIT_COLS.flat().map(k => [k, String(live[k] ?? "").trim() || h[k]])); })();
-  const quota = quotaPick === null ? quota0 : quotaPick;
-  const setRelayOn = setRelayPick, setQuota = setQuotaPick;
   const nodeDown = nodeStale(node) || inProc(nrec.proc_status);
   const lk = nodeStale(node) ? "down" : (meta.handshake_age == null ? "connecting" : (meta.handshake_age < 180 ? "up" : "down"));
   const lkLabel = { up: "connected", connecting: "connecting", down: "down" }[lk];
@@ -860,17 +853,14 @@ export function ConnectionEditSheet({ node, iface }) {
   const [busy, setBusy] = useState(false), [saveErr, setSaveErr] = useState("");
   const saveDial = async () => {
     const r = await sheetSend(() => api.connectionUpdate({ node, peer, dial_src: dialSrc, dial_endpoint: dialEp,
-                                         relay_mode: relayOn ? "relay" : "forward", relay_quota_pct: Number(quota) || 50,
                                          ...(typeSet !== typeSet0 ? { mesh_awg_gen: typeSet } : {}),
                                          ...(awgChanged ? { mesh_awg: Object.fromEntries(JSON.parse(tplKey(awgSet))) } : {}) }), setSaveErr, setBusy);
     if (!r.ok) return;
     closeModal();
     Store.poll().catch(() => {});
   };
-  const QUOTA_MAX = 90;
-  const quotaErr = (() => { const q = Number(quota); return (!Number.isInteger(q) || q < 5 || q > QUOTA_MAX) ? T("CPU cap must be between {v1} and {v2}", { v1: "5", v2: String(QUOTA_MAX) }) : ""; })();
   const connDirty = dialSrc !== (meta.dial_src || "") || dialEp !== (meta.dial_endpoint || "")
-    || relayOn !== relayOn0 || quota !== quota0 || relink;
+    || relink;
   const allMeta = Store.describe[node] || {};
   const carried = Object.keys(allMeta).filter(k => !allMeta[k].system
     && allMeta[k].egress_mode === "forward" && allMeta[k].egress_node === peer)
@@ -884,7 +874,7 @@ export function ConnectionEditSheet({ node, iface }) {
   const ifBadge = k => html`<span class=${"tg tg-" + ((allMeta[k].awg_params && Object.keys(allMeta[k].awg_params).length) ? "awg" : "wg") + awg3Cls(node, k)} ...${awg3Tip(node, k)}>${k}</span>`;
   const peerNm = html`<b style=${"color:" + Store.nodeColor(peer)}>${Store.nodeName(peer)}</b>`;
   return html`<${Sheet} title=${T("Connection to {v1}", { v1: Store.nodeName(peer) })} width=${680} onClose=${closeModal} err=${saveErr}
-      foot=${footRow({ onCancel: closeModal, disabled: busy || nodeDown || !connDirty || !!quotaErr, title: nodeDown ? T("{v1} isn't reporting — reconnect it before changing this link", { v1: Store.nodeName(node) }) : (quotaErr || (!connDirty ? T("No changes to save") : "")), onAction: saveDial, action: T("Save") })}>
+      foot=${footRow({ onCancel: closeModal, disabled: busy || nodeDown || !connDirty, title: nodeDown ? T("{v1} isn't reporting — reconnect it before changing this link", { v1: Store.nodeName(node) }) : (!connDirty ? T("No changes to save") : ""), onAction: saveDial, action: T("Save") })}>
     <div class="conncard">
       <div class="conncard-top">
         <span class=${"iftype " + proto}>${T("System {v1}", { v1: proto.toUpperCase() })}</span>
@@ -929,88 +919,6 @@ export function ConnectionEditSheet({ node, iface }) {
         <div class="fwd-list">${smartCarried.map(s => html`<div class="fwd-row">${ifBadge(s.iface)} <span class="faint">(${s.cats.map(catLabelOf).join(", ")})</span></div>`)}</div>` : null}
       <div class="hint" style="margin-top:16px">${Trich("These interfaces' client traffic exits the fleet through *{node}*{smart}.", { node: Store.nodeName(peer), smart: smartCarried.length ? T(" — smart-routed by destination") : "" })}</div>
     </div>` : null}
-    ${(() => {
-      const rst = ((Store.stats[node] || {}).relay) || {};
-      const elig = Object.entries(((nrec.relay || {}).eligibility) || {}).filter(([, e]) => e.via === peer);
-      const canRelay = elig.filter(([, e]) => !e.why).map(([k]) => k);
-      const barred = elig.filter(([, e]) => e.why);
-      const smartLegs = elig.filter(([, e]) => !e.why && e.mark);
-      const legIfaces = [...new Set(smartLegs.map(([k, e]) => e.iface || k))];
-      if (!elig.length) {
-        const _fromPeer = Object.entries(((prec.relay || {}).eligibility) || {}).filter(([, e]) => e.via === node);
-        const _why = _fromPeer.length
-          ? Trich("The traffic on this leg comes from *{peer}*, so its datapath is chosen there — open this link from {peer}'s page.",
-                  { peer: Store.nodeName(peer) })
-          : smartCarried.length
-            ? Trich("The panel hasn't worked out this link's routes yet, so there is nothing to accelerate here. The choice appears after *{node}*'s next sync.",
-                    { node: Store.nodeName(node) })
-            : T("TCP Relay has no compatible route on this link.");
-        return html`<div class="dp-sec">
-          <div class="dp-row"><span class="dp-l">${T("Datapath")}</span>
-            <span class="faint">${T("Forward")}</span></div>
-          <div class="hint" style="margin-top:6px">${_why}</div>
-        </div>`;
-      }
-      const live = canRelay.map(k => [k, ((rst.ifaces || {})[k]) || null]);
-      const running = live.filter(([, v]) => v && v.ok);
-      const stalled = live.map(([, v]) => (v && !v.ok && v.why) || "").filter(Boolean)[0] || rst.why || "";
-      const conns = running.reduce((a, [, v]) => a + (v.live || 0), 0);
-      const down = running.reduce((a, [, v]) => a + (v.bytes_down || 0), 0);
-      const up = running.reduce((a, [, v]) => a + (v.bytes_up || 0), 0);
-      return html`<div class="dp-sec">
-        <div class="dp-row">
-          <span class="dp-l">${T("Datapath")}</span>
-          <div class="dpsw" role="radiogroup" aria-label=${T("Datapath")}>
-            <button type="button" role="radio" aria-checked=${!relayOn} class=${!relayOn ? "on" : ""}
-              onClick=${() => setRelayOn(false)}>${T("Forward")}</button>
-            <button type="button" role="radio" aria-checked=${relayOn} disabled=${!canRelay.length}
-              title=${!canRelay.length ? T("No interface on this link can be relayed") : ""}
-              class=${"sw-relay" + (relayOn ? " on" : "")} onClick=${() => setRelayOn(true)}>${T("Relay")}</button>
-          </div>
-          ${relayOn ? html`<div class="dp-cpu">
-            <span class="dp-l">${T("CPU cap")}</span>
-            <input type="number" min="5" max=${QUOTA_MAX} value=${quota} onInput=${e => setQuota(e.target.value)}/>
-            <span class="u">%</span>
-          </div>` : null}
-        </div>
-        ${(() => {
-          const _l = (meta.link || {});
-          const _ls = typeof _l.loss === "number" ? _l.loss : null;
-          if (_l.rtt_ms == null || _ls === null) return null;
-          return _ls > 0
-            ? html`<div class="hint dp-verdict warn"><${Ic} i="warn"/> ${Trich("This leg is losing *{v1}%* right now — that is the case for Relay.", { v1: String(_ls) })}</div>`
-            : html`<div class="hint dp-verdict ok"><${Ic} i="check"/> ${Trich("This leg is clean right now — *Forward* is the cheaper choice.")}</div>`;
-        })()}
-        ${relayOn && smartLegs.length ? html`<div class="hint" style="margin-top:9px">${
-          Trich("Only the destinations *{ifaces}* routes over this link are relayed — the rest of that traffic is untouched. And the relay terminates TCP, so UDP keeps forwarding either way.",
-                { ifaces: legIfaces.join(", ") })}</div>` : null}
-        <div class="hint dp-why">${relayOn
-          ? Trich("*{node}* answers the client itself and opens its own connection to {peer}. Loss on the link stops reaching the client, so a bad leg costs the user far less. In exchange it uses noticeably more CPU, and on a link that is already healthy it buys nothing. The cap is {node}'s whole relay budget, shared by every leg it accelerates.", { node: Store.nodeName(node), peer: Store.nodeName(peer) })
-          : Trich("Packets cross this link untouched. The simplest and cheapest option — *{node}* barely spends CPU on them and there is nothing in the path to fail. Right while the link to {peer} is healthy.", { node: Store.nodeName(node), peer: Store.nodeName(peer) })}</div>
-        ${relayOn0 ? html`<div class="conncard" style="margin-top:11px"><div class="conn-grid">
-            ${Cell(T("col|State"), running.length
-              ? html`<span class="lkpill up"><span class="lkdot up"></span>${T("relaying")}</span>`
-              : html`<span class="lkpill down"><span class="lkdot down"></span>${T("not relaying")}</span>`)}
-            ${running.length
-              ? Cell(T("Connections"), String(conns))
-              : Cell(T("Reason"), html`<span class="faint">${stalled || T("waiting for the node")}</span>`)}
-            ${running.length ? Cell(T("Carried"), fmtBytes(down) + " ↓  " + fmtBytes(up) + " ↑") : null}
-            ${(() => {
-              const eff = live.map(([, v]) => v && v.quota_pct).find(v => v != null);
-              return (eff != null && String(eff) !== quota0)
-                ? Cell(T("CPU cap"), html`<span class="dp-num" style="color:var(--warn)">${T("{v1}% enforced, {v2}% set", { v1: eff, v2: quota0 })}</span>`)
-                : null;
-            })()}
-        </div></div>` : null}
-        ${barred.length ? html`<div class="notice warn" style="margin-top:11px"><${Ic} i="warn"/><span>
-          ${
-            barred.map(([k, e]) => html`<div>${Trich("*{v1}* can't be relayed — {v2}. It keeps forwarding.", { v1: e.iface || k, v2: e.why })}</div>`)}
-        </span></div>` : null}
-        ${quotaErr ? html`<div class="notice err" style="margin-top:9px"><${Ic} i="warn"/><span>${quotaErr}</span></div>` : null}
-        ${relayOn !== relayOn0 ? html`<div class="notice warn" style="margin-top:11px"><${Ic} i="warn"/><span>
-          ${Trich("Saving this drops every TCP connection currently crossing this link. Clients reconnect on their own.")}</span></div>` : null}
-      </div>`;
-    })()}
     <div class="hint" style="margin-top:14px">${(Store.panelSettings || {}).mesh_effective === "demand"
       ? Trich("This is a panel-managed mesh link to *{node}*. On demand, a link exists while a forward, a smart rule or its own settings use it, and is removed an hour after nothing does.", { node: Store.nodeName(peer) })
       : Trich("This is a panel-managed mesh link to *{node}*. It's created and torn down automatically as nodes are added or removed.", { node: Store.nodeName(peer) })}
