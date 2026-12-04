@@ -5059,104 +5059,94 @@ def _ensure_doh_block(observe, strict, res):
 
 
 MECH_NFT_TABLE = "swg_mech"
-_MECH_ON = {"subs": 0}
-
-def _mech_meter(subnet):
-    return "psc_" + re.sub(r"[^0-9a-z]", "_", subnet.lower())
-def _mech_flagged(subnet):
-    return "pscf_" + re.sub(r"[^0-9a-z]", "_", subnet.lower())
-def _mech_ports(subnet):
-    return "mps_" + re.sub(r"[^0-9a-z]", "_", subnet.lower())
-def _mech_scanseen(subnet):
-    return "scs_" + re.sub(r"[^0-9a-z]", "_", subnet.lower())
-def _mech_scanmeter(subnet):
-    return "scm_" + re.sub(r"[^0-9a-z]", "_", subnet.lower())
-def _mech_scanflag(subnet):
-    return "scf_" + re.sub(r"[^0-9a-z]", "_", subnet.lower())
+# This packet bit is set by VPN ingress and cleared by the abuse filter before policy routing.
+VPN_ABUSE_BIT = 0x80000000
+VPN_ABUSE_CLEAR = 0xffffffff ^ VPN_ABUSE_BIT
+VPN_UPLOAD_DEFAULT_MBIT = 100
+VPN_UPLOAD_MAX_MBIT = (2**32 - 1) // 125000
+_MECH_ON = {"ready": False}
 
 SCAN_PORTS = ("tcp . 22", "tcp . 2222", "tcp . 23", "tcp . 3389", "tcp . 5900", "tcp . 5901", "tcp . 445",
               "tcp . 139", "tcp . 135", "tcp . 1433", "tcp . 3306", "tcp . 5432", "tcp . 6379", "tcp . 27017",
               "tcp . 9200", "tcp . 5984", "tcp . 11211", "tcp . 2375", "tcp . 2376", "tcp . 8291", "tcp . 8728",
               "udp . 161", "udp . 1900", "udp . 11211", "udp . 389", "udp . 19")
 SCAN_B = 15
-SCAN_WIN_UNIT = "hour"
 SCAN_WIN_S = 3600
 
-def _ensure_mech_block(mech, res, scan_allow=()):
+
+def _mech_rules(quic, scan_allow, upload_mbit):
+    table = MECH_NFT_TABLE
+    lines = [f"table inet {table} {{}}", f"delete table inet {table}", f"table inet {table} {{",
+             "  counter smtp_drop {}", "  counter scan_drop {}", "  counter new_flow_drop {}",
+             "  counter upload_drop {}", "  counter quic_drop {}",
+             "  set scan_seen { type ipv4_addr . ipv4_addr; flags dynamic,timeout; size 65535; }",
+             "  set scan_hits { type ipv4_addr; flags dynamic,timeout; size 65535; }",
+             "  set scan_banned { type ipv4_addr; flags dynamic,timeout; size 65535; }",
+             "  set scan_flagged { type ipv4_addr; flags dynamic,timeout; size 65535; }",
+             "  set new_flow { type ipv4_addr; flags dynamic,timeout; size 65535; }",
+             "  set scanports { type inet_proto . inet_service; flags interval; elements = { " + ", ".join(SCAN_PORTS) + " }; }",
+             "  set private { type ipv4_addr; flags interval; elements = { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,"
+             " 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }; }"]
+    if scan_allow:
+        lines.append("  set scanallow { type ipv4_addr; flags interval; elements = { " + ", ".join(scan_allow) + " }; }")
+    if upload_mbit:
+        lines.append("  set upload { type ipv4_addr; flags dynamic,timeout; size 65535; }")
+    lines += [f"  chain pre {{ type filter {MECH_HOOK}; policy accept;",
+              f"    meta mark & {VPN_ABUSE_BIT:#x} != 0 jump vpn",
+              f"    meta mark & {VPN_ABUSE_BIT:#x} != 0 meta mark set meta mark & {VPN_ABUSE_CLEAR:#x}"]
+    if quic:
+        lines.append("    ip saddr { " + ", ".join(quic) + " } fib daddr type != local udp dport 443 counter name quic_drop drop")
+    lines += ["  }", "  chain vpn {",
+              "    tcp dport 25 counter name smtp_drop drop"]
+    if upload_mbit:
+        lines.append(f"    update @upload {{ ip saddr timeout 60s limit rate over {upload_mbit * 125000} bytes/second }}"
+                     " counter name upload_drop drop")
+    trusted = "ip saddr != @scanallow " if scan_allow else ""
+    lines += ["    ct state new " + trusted + "fib daddr type != local jump check_new",
+              "  }", "  chain check_new {",
+              "    ip daddr != @private meta l4proto . th dport @scanports jump check_targets",
+              "    update @new_flow { ip saddr timeout 10s limit rate over 200/second burst 200 packets }"
+              " update @scan_flagged { ip saddr timeout 600s } counter name new_flow_drop drop",
+              "  }", "  chain check_targets {",
+              "    ip saddr @scan_banned update @scan_banned { ip saddr timeout 600s }"
+              " update @scan_flagged { ip saddr timeout 600s } counter name scan_drop drop",
+              "    ip saddr . ip daddr != @scan_seen"
+              f" add @scan_seen {{ ip saddr . ip daddr timeout {SCAN_WIN_S}s }}"
+              f" update @scan_hits {{ ip saddr timeout {SCAN_WIN_S}s limit rate over {SCAN_B}/hour burst {SCAN_B} packets }}"
+              " add @scan_banned { ip saddr timeout 600s } update @scan_flagged { ip saddr timeout 600s }"
+              " counter name scan_drop drop",
+              "  }", "}"]
+    return "\n".join(lines) + "\n"
+
+
+def _ensure_mech_block(mech, res, scan_allow=(), upload_mbit=VPN_UPLOAD_DEFAULT_MBIT):
+    _MECH_ON["ready"] = False
     try:
-        have = run(["nft", "list", "table", "inet", MECH_NFT_TABLE])
-        portsets = {}
-        meters = []
-        for S in sorted(mech or {}):
-            cats = set(mech.get(S) or [])
-            els = []
-            if "smtp" in cats:     els.append("tcp . 25")
-            if "quic" in cats:     els.append("udp . 443")
-            if els:                portsets[S] = sorted(els)
-            if "portscan" in cats: meters.append(S)
-        _MECH_ON["subs"] = len(set(portsets) | set(meters))
-        if not portsets and not meters:
-            if have.returncode == 0:
-                run(["nft", "delete", "table", "inet", MECH_NFT_TABLE]); res["changed"] += 1
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(GEO_DIR, ".mech.sig"))
-            return
-        _sa = sorted({str(a).strip() for a in (scan_allow or []) if str(a).strip()})
-        _scan = {"sa": _sa, "sp": list(SCAN_PORTS), "b": SCAN_B, "wu": SCAN_WIN_UNIT, "ws": SCAN_WIN_S} if meters else {}
-        sig = hashlib.sha256(json.dumps({"p": portsets, "m": sorted(meters), "scan": _scan, "v": 9}, sort_keys=True).encode()).hexdigest()
+        have = run(["nft", "-t", "list", "table", "inet", MECH_NFT_TABLE])
+        quic = _collapse4(subnet for subnet, categories in (mech or {}).items() if "quic" in categories)
+        allowed = _collapse4(scan_allow)
+        if type(upload_mbit) is not int or not 0 <= upload_mbit <= VPN_UPLOAD_MAX_MBIT:
+            upload_mbit = VPN_UPLOAD_DEFAULT_MBIT
+        body = _mech_rules(quic, allowed, upload_mbit)
+        sig = hashlib.sha256(body.encode()).hexdigest()
         sigf = os.path.join(GEO_DIR, ".mech.sig")
         cur = ""
         with contextlib.suppress(OSError):
             cur = open(sigf).read().strip()
-        if have.returncode == 0 and cur == sig and MECH_HOOK in (have.stdout or "") and " drop" in (have.stdout or ""):
+        if (have.returncode == 0 and cur == sig and "jump vpn" in have.stdout
+                and re.search(r'counter name "?smtp_drop"? drop', have.stdout)):
+            _MECH_ON["ready"] = True
             return
-        lines = ["delete table inet " + MECH_NFT_TABLE] if have.returncode == 0 else []
-        lines.append("table inet " + MECH_NFT_TABLE + " {")
-        for S, els in sorted(portsets.items()):
-            lines.append("  set " + _mech_ports(S) + " { type inet_proto . inet_service; flags interval; elements = { " + ", ".join(els) + " } }")
-        for S in sorted(meters):
-            lines.append("  set " + _mech_flagged(S) + " { typeof ip saddr; flags timeout; }")
-        if meters and _sa:
-            lines.append("  set scanallow { typeof ip saddr; flags interval; auto-merge; elements = { " + ", ".join(_sa) + " } }")
-        if meters:
-            lines.append("  set scanports { type inet_proto . inet_service; flags interval; elements = { " + ", ".join(SCAN_PORTS) + " } }")
-            lines.append("  set priv { typeof ip daddr; flags interval; elements = { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } }")
-            for S in sorted(meters):
-                lines.append("  set " + _mech_scanseen(S) + " { type ipv4_addr . ipv4_addr; flags timeout; size 65535; }")
-                lines.append("  set " + _mech_scanflag(S) + " { typeof ip saddr; flags timeout; }")
-        lines.append("  chain pre { type filter hook prerouting priority mangle - 10; policy accept;")
-        for S in sorted(portsets):
-            lines.append("    ip saddr " + S + " fib daddr type != local meta l4proto . th dport @" + _mech_ports(S) + " counter drop")
-        _na = "ip saddr != @scanallow " if _sa else ""
-        if meters:
-            for S in sorted(meters):
-                lines.append("    ip saddr " + S + " ct state new meta l4proto . th dport @scanports " + _na +
-                             "ip saddr @" + _mech_scanflag(S) + " ip daddr != @priv fib daddr type != local update @" + _mech_scanflag(S) +
-                             " { ip saddr timeout 600s } update @" + _mech_flagged(S) + " { ip saddr timeout 600s } counter drop")
-            for S in sorted(meters):
-                lines.append("    ip saddr " + S + " ct state new meta l4proto . th dport @scanports " + _na +
-                             "ip daddr != @priv fib daddr type != local ip saddr . ip daddr != @" + _mech_scanseen(S) +
-                             " add @" + _mech_scanseen(S) + " { ip saddr . ip daddr timeout " + str(SCAN_WIN_S) + "s } "
-                             "meter " + _mech_scanmeter(S) + " { ip saddr limit rate over " + str(SCAN_B) + "/" + SCAN_WIN_UNIT +
-                             " burst " + str(SCAN_B) + " packets } add @" + _mech_scanflag(S) + " { ip saddr timeout 600s } add @" + _mech_flagged(S) + " { ip saddr timeout 600s } counter drop")
-        for S in sorted(meters):
-            lines.append("    ip saddr " + S + " ct state new " + _na + "fib daddr type != local meter " + _mech_meter(S) +
-                         " { ip saddr limit rate over 200/second burst 200 packets } add @" + _mech_flagged(S) + " { ip saddr timeout 600s } counter drop")
-        lines += ["  }", "}"]
-        with contextlib.suppress(OSError):
-            os.makedirs(GEO_DIR, exist_ok=True)
-        path = os.path.join(GEO_DIR, ".mech.nft")
-        with open(path, "w") as f:
-            f.write("\n".join(lines) + "\n")
-        rc = run(["nft", "-f", path]).returncode
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        if rc == 0:
+        result = run(["nft", "-f", "-"], input_text=body)
+        if result.returncode == 0:
+            _MECH_ON["ready"] = True
             with contextlib.suppress(OSError):
-                open(sigf, "w").write(sig)
+                os.makedirs(GEO_DIR, exist_ok=True)
+                with open(sigf, "w") as f:
+                    f.write(sig)
             res["changed"] += 1
         else:
-            res["errors"].append("mech block nft load failed")
+            res["errors"].append("mech block: " + ((result.stderr or "").strip() or "nft load failed")[:160])
     except Exception as e:
         res["errors"].append("mech block: " + str(e)[:120])
 
@@ -9265,7 +9255,8 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     else:
         _ensure_sni_router(None, [], res)
     _ensure_doh_block([], sorted(_doh_mech), res)
-    _ensure_mech_block(_mech, res, scan_allow=(smart or {}).get("scan_allow") or [])
+    _ensure_mech_block(_mech, res, scan_allow=(smart or {}).get("scan_allow") or (),
+                       upload_mbit=(smart or {}).get("vpn_upload_mbit", VPN_UPLOAD_DEFAULT_MBIT))
     res["access_ready"] = not res["errors"]
     _ensure_p2p((smart or {}).get("p2p"), _mech, node_cfg, res,
                 portok=(smart or {}).get("p2p_portok"),
@@ -9816,26 +9807,23 @@ def _block_activity():
                    for o in sj.get("nftables", []) if "set" in o for e in (o["set"].get("elem") or [])]
             if ips:
                 out.setdefault("*", {})["torrent_ips"] = [str(i) for i in ips]
-    mech = ""
-    with contextlib.suppress(Exception):
-        mech = _nft_kept(["nft", "list", "table", "inet", "swg_mech"], structural=False).stdout or ""
-    with contextlib.suppress(Exception):
-        for sub, fset in re.findall(r"ip saddr (" + IP + r")[^\n]*?add @(pscf_\S+)", mech):
-            with contextlib.suppress(Exception):
-                blk = re.search(r"set " + re.escape(fset) + r" \{(.*?)\n[ \t]*\}", mech, re.S)
-                sm = re.search(r"elements = \{([^}]*)\}", blk.group(1)) if blk else None
-                ips = re.findall(r"\d+\.\d+\.\d+\.\d+", sm.group(1)) if sm else []
-                out.setdefault(sub, {})["scan"] = len(ips)
-                if ips:
-                    out[sub]["scan_ips"] = ips
-    with contextlib.suppress(Exception):
-        for ln in mech.splitlines():
-            if "@mps_" not in ln or "drop" not in ln:
-                continue
-            sub = re.search(r"ip saddr (" + IP + r")", ln)
-            pk = re.search(r"counter packets (\d+)", ln)
-            if sub and pk:
-                out.setdefault(sub.group(1), {})["mech"] = int(pk.group(1))
+    if _MECH_ON["ready"]:
+        with contextlib.suppress(Exception):
+            counters = _nft_counters(MECH_NFT_TABLE)
+            if counters is None:
+                counters_json = run(["nft", "-j", "list", "counters", "table", "inet", MECH_NFT_TABLE])
+                counters = {c["name"]: (int(c.get("packets", 0)), int(c.get("bytes", 0)))
+                            for entry in json.loads(counters_json.stdout)["nftables"] if (c := entry.get("counter"))}
+            activity = out.setdefault("*", {})
+            activity["mech"] = sum(counters[name][0] for name in ("smtp_drop", "quic_drop") if name in counters)
+            activity.update({name: counters[name][0] for name in ("smtp_drop", "scan_drop", "new_flow_drop", "upload_drop")
+                             if name in counters})
+        with contextlib.suppress(Exception):
+            flagged = run(["nft", "list", "set", "inet", MECH_NFT_TABLE, "scan_flagged"]).stdout or ""
+            elements = re.search(r"elements = \{([^}]*)\}", flagged)
+            if elements:
+                ips = re.findall(r"\d+\.\d+\.\d+\.\d+", elements.group(1))
+                out.setdefault("*", {}).update(scan=len(ips), scan_ips=ips)
     with contextlib.suppress(Exception):
         _bsw = {x[0] for c2, lst in ((_SHADOW["v"] or {}).get("by_target") or {}).items() if str(c2).startswith("blku") for x in lst}
         _st = _smart_table()
@@ -9911,7 +9899,7 @@ def smart_status():
         base["no_lower"] = _SMART_MODE["no_lower"]
     if t["rc"] != 0:
         return {**base, "active": False, "sets": {}, "rules": 0, "resets": 0,
-                **({"block": _block_activity()} if (_MECH_ON["subs"] or _P2P["on"]) else {})}
+                **({"block": _block_activity()} if (_MECH_ON["ready"] or _P2P["on"]) else {})}
     rules = len(_SMART_MARK_RE.findall(t["out"]))
     resets = sum(int(x) for x in re.findall(r"meta mark 0x0*9999 counter packets (\d+)", _smart_forward()))
     return {**base, "active": rules > 0,
@@ -9978,27 +9966,39 @@ def _vpn_access_nft(clients, client_ips, links, transit, probes, active_links, c
         return f"  set {kind} {{ type ifname;" + elements([f'"{d}"' for d in devices]) + " }"
 
     mark_flow = f"ct label set ct label | {VPN_MESH_FLOW}"
+    mark_abuse = f"meta mark set meta mark | {VPN_ABUSE_BIT:#x}"
+    pending_abuse = f"meta mark & {VPN_ABUSE_BIT:#x} != 0"
     reply = f"ct direction reply ct state established,related ct label {VPN_MESH_FLOW}"
     sources = [f'"{dev}" . {address}' for dev, address in client_ips]
     routes = [f'"{dev}" . {net} . "{out}"' for dev, out in sorted({(d, o) for d, _, o in transit})
               for net in _collapse4(n for d, n, o in transit if (d, o) == (dev, out))]
     forward_sources = [f'"{dev}" . {net}' for dev in sorted({d for d, _, _ in transit})
                        for net in _collapse4(n for d, n, _ in transit if d == dev)]
+    transit_clients = [(dev, subnet) for dev, subnet, _ in transit
+                       if not ipaddress.IPv4Network(subnet, strict=False).overlaps(CASCADE_PATH_NET)]
+    transit_sources = [f'"{dev}" . {net}' for dev in sorted({d for d, _ in transit_clients})
+                       for net in _collapse4(n for d, n in transit_clients if d == dev)]
     lines = [f"table inet {VPN_ACCESS_TABLE} {{}}", f"delete table inet {VPN_ACCESS_TABLE}",
              f"table inet {VPN_ACCESS_TABLE} {{", names("clients", clients), names("mesh", links),
              names("active_mesh", active_links),
              "  set client_ips { type ifname . ipv4_addr;" + elements(sources) + " }",
              "  set transit_src { type ifname . ipv4_addr; flags interval;" + elements(forward_sources) + " }",
+             "  set transit_clients { type ifname . ipv4_addr; flags interval;" + elements(transit_sources) + " }",
              "  set transit_out { type ifname . ipv4_addr . ifname; flags interval;" + elements(routes) + " }",
              "  chain ingress { type filter hook prerouting priority mangle - 25; policy accept;",
-             "    iifname @clients iifname . ip saddr @client_ips return",
+             f"    {pending_abuse} meta mark set meta mark & {VPN_ABUSE_CLEAR:#x}",
+             f"    iifname @clients iifname . ip saddr @client_ips {mark_abuse} return",
              "    iifname @clients counter drop",
              f"    iifname @active_mesh {reply} return"]
     for dev, (local, peer) in sorted(links.items()):
         if local and peer:
             lines.append(f'    iifname "{dev}" ip saddr {peer} ip daddr {local} icmp type {{ echo-request, echo-reply }} return')
-    lines += [f"    iifname @mesh iifname . ip saddr @transit_src {mark_flow} return",
+    lines += [f"    iifname @mesh iifname . ip saddr @transit_clients {mark_flow} {mark_abuse} return",
+              f"    iifname @mesh iifname . ip saddr @transit_src tcp dport 443 {mark_flow} return",
+              f"    iifname @mesh iifname . ip saddr @transit_src ip daddr {S5X_DNS} udp dport 53 {mark_flow} return",
               "    iifname @mesh counter drop", "  }",
+              "  chain require_filter { type filter hook prerouting priority mangle - 9; policy accept;",
+              f"    {pending_abuse} counter drop", "  }",
               "  chain forwarding { type filter hook forward priority filter + 2; policy accept;",
               "    iifname @mesh oifname @mesh counter drop"]
     for dev, _, mark in client_paths:
@@ -11613,6 +11613,7 @@ def build_snapshot(node_cfg, online_max, last_samples, now=None):
     snap["exits"] = list(_EXITS["list"])
     snap["exit_kinds"] = list(EXIT_KINDS)
     snap["static_egress"] = {"v": 1, **{k: _STATIC_EGRESS[k] for k in ("active", "blocked", "ready")}}
+    snap["vpn_abuse"] = _MECH_ON["ready"]
     snap["cascade_paths"] = {"v": 3, "ready": _CASCADE_PATHS["ready"], "clients_ready": _CASCADE_PATHS["clients_ready"],
                              "health": dict(_CASCADE_PATHS["health"])}
     if hcfg.get("enabled", True):

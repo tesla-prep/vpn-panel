@@ -674,9 +674,10 @@ export function blockActiveN(node, value, p2p) {
   const own = p2p && p2p.action && nrec.p2p_eff === "iface" ? 1 : 0;
   if (!bc) return ids.length + own;
   const mode = nrec.routing_mode || "kernel";
-  return own + ids.filter(id => { const c = (bc.categories || {})[id];
-    return c && c.enabled !== false && (c.kind === "mechanism" ? !MECH_UNBUILT.has(id)
-      : ((c.enabled_nodes || []).includes(node) && blockCatLive(mode, bc.providers, c))); }).length;
+  return own + Object.values(bc.categories || {}).filter(c => c &&
+    ((c.vpn_wide && nrec.vpn_abuse) || (ids.includes(c.id) && c.enabled !== false &&
+    (c.kind === "mechanism" ? !MECH_UNBUILT.has(c.id)
+      : ((c.enabled_nodes || []).includes(node) && blockCatLive(mode, bc.providers, c)))))).length;
 }
 
 export const p2pVal = p => !p || !p.action ? "" : p.action === "dev" ? "dev:" + p.exit_id : p.action === "exit" ? "exit:" + p.node : p.action;
@@ -759,11 +760,13 @@ function nbLine(node, mode) {
 export function BlockTraffic({ node, value, onChange, p2p, onP2p }) {
   useStore(); useEffect(() => { loadBlockCatalog(); }, []);
   const bc = Store.blockCatalog;
-  const mode = ((Store.nodes || []).find(n => n.id === node) || {}).routing_mode || "kernel";
+  const nrec = (Store.nodes || []).find(n => n.id === node) || {};
+  const mode = nrec.routing_mode || "kernel";
   const active = id => (value || []).includes(id);
   const toggle = id => { const s = new Set(value || []); s.has(id) ? s.delete(id) : s.add(id); onChange([...s]); };
   if (!bc) return html`<div class="blk-field"><div class="hint">${T("Loading block catalog…")}</div></div>`;
-  const list = Object.values(bc.categories || {}).filter(c => c.enabled !== false);
+  const vpnWide = c => c.vpn_wide && nrec.vpn_abuse;
+  const list = Object.values(bc.categories || {}).filter(c => c.enabled !== false || vpnWide(c));
   const availOn = c => (c.enabled_nodes || []).includes(node);
   const content = list.filter(c => (c.kind === "content" || c.kind === "ip") && availOn(c));
   const selectedSources = content.filter(c => active(c.id)).flatMap(c => c.sources || []);
@@ -776,8 +779,9 @@ export function BlockTraffic({ node, value, onChange, p2p, onP2p }) {
                  : dead ? T("None of this category's lists is in use — their providers are switched off, or it has no lists yet. It blocks nothing until one is.")
                  : (c.kind === "ip" ? T("Matched by IP address — works in every mode.") : T("Matched by domain name."))}
       onClick=${() => { if (!dis) toggle(c.id); }}><span class="blkchip-g">⊘</span>${c.label}</button>`; };
-  const mchip = c => html`<button type="button" key=${c.id} class=${"blkchip mech" + (active(c.id) ? " on" : "")}
-      title=${MECH_HINT()[c.id] || ""} onClick=${() => toggle(c.id)}><span class="blkchip-g">⊘</span>${blockCatLabel(c.label)}</button>`;
+  const mchip = c => html`<button type="button" key=${c.id} class=${"blkchip mech" + (vpnWide(c) || active(c.id) ? " on" : "")}
+      disabled=${vpnWide(c)} title=${vpnWide(c) ? T("Applies to all VPN clients on this node.") : MECH_HINT()[c.id] || ""}
+      onClick=${() => toggle(c.id)}><span class="blkchip-g">⊘</span>${blockCatLabel(c.label)}</button>`;
   return html`<div class="blk-field">
     <div class="blk-grp"><div class="blk-gtitle">${T("Content filtering")}</div>
       ${content.length ? html`<div class="blk-chips">${content.map(chip)}</div>`
@@ -898,7 +902,7 @@ export const allBlockPreemptsNames = (mode, rows) => {
     && rows.slice(0, k).some(up => _byName(up) && (!r.who || rowCovers(up, r))));
 };
 
-export function portsNote(mode, row, blk = []) {
+export function portsNote(mode, row, blk = [], vpnAbuse = false) {
   const p = portsOf(row);
   if (!p) return null;
   if (portsClean(p.proto, p.list).bad)
@@ -910,8 +914,8 @@ export function portsNote(mode, row, blk = []) {
     say(named(443), mode === "sni" || mode === "sni_kernel"
       ? T("This node drops QUIC (UDP 443) before any rule, so web browsers fall back to TCP — this rule never sees UDP 443.")
       : T("This interface's QUIC filter drops UDP 443 before any rule — this rule never sees it."));
-  if ((blk || []).includes("smtp") && portsReach(p, "tcp", 25))
-    say(named(25), T("This interface's SMTP filter drops TCP 25 before any rule — this rule never sees it."));
+  if ((vpnAbuse || (blk || []).includes("smtp")) && portsReach(p, "tcp", 25))
+    say(named(25), T("The VPN SMTP filter drops outbound TCP 25 before routing rules."));
   if (mode === "forcedns" && (portsReach(p, "udp", 53) || portsReach(p, "tcp", 53)))
     say(named(53) || row.action === "block", row.action === "block"
       ? T("This rule drops your clients' DNS to these addresses before Force DNS can answer it.")
@@ -931,8 +935,8 @@ const PROTO_LABEL = () => ({ tcp: "TCP", udp: "UDP", both: T("TCP and UDP") });
 export const portsLabel = p => !p ? "" : portsClean(p.proto, p.list).bad ? T("ports unreadable")
   : p.list ? PROTO_LABEL()[p.proto] + " " + p.list.split(",").join(", ").replace(/-/g, "\u2013")
   : T("every {proto} port", { proto: PROTO_LABEL()[p.proto] });
-function PortChip({ row, mode, blk }) {
-  const n = portsNote(mode, row, blk);
+function PortChip({ row, mode, blk, vpnAbuse }) {
+  const n = portsNote(mode, row, blk, vpnAbuse);
   return html`<span class=${"whochip portchip" + (n && n.warn ? " warn" : "")} title=${(n ? n.text + " " : "") + T("Only this traffic takes the rule — the rest goes on to the rules below.")}>${n && n.warn
     ? html`<${Ic} i="warn"/>` : null}${portsLabel(portsOf(row))}</span>`;
 }
@@ -1642,7 +1646,8 @@ export function RoutingRules({ node, iface, rows, catchAll, exitIps, directIp, o
         <span class="drag-grip" title=${T("Drag to reorder")} ...${rs.grip(row._gid)} dangerouslySetInnerHTML=${{ __html: GRIP_SVG }}></span>
         ${(() => { const _xip = row.action === "exit" && !row.cascade ? shownIps[row.node] : "", _dip = row.action === "direct" && dipOn ? directIp : "";
           const dest = html`${row.who ? html`<${WhoChip} who=${row.who} rep=${whoOf(row.who)} node=${node}/>` : null}
-              ${row.ports ? html`<${PortChip} row=${row} mode=${_mode} blk=${blk}/>` : null}
+              ${row.ports ? html`<${PortChip} row=${row} mode=${_mode} blk=${blk}
+                vpnAbuse=${_nrec?.vpn_abuse}/>` : null}
               ${row.aud ? html`<span class="whochip" title=${row.aud === "local" ? T("This node's own clients") : T("Traffic cascaded in from other nodes")}><${Ic} i="users"/>${row.aud === "local" ? T("chip|own clients") : T("chip|cascaded in")}</span>` : null}
               ${_xip ? html`<${AsChip} ip=${_xip} node=${row.node}/>` : _dip ? html`<${AsChip} ip=${_dip} node=${node} direct/>` : null}
               ${row.locked ? null : tuneBtn(row.cascade || row.who || row.aud || row.ports || _xip || _dip, () => openRule(row))}<span class="rrdest" title=${row.locked ? T("Stored as written — this rule is kept exactly as it is.") : ""}>

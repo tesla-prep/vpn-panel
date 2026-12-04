@@ -7011,6 +7011,9 @@ MECH_CATEGORIES = {
     "doh":         ("DoH / DoT / DoQ",             False, "ipset+port",  "all"),
     "webrtc":      ("WebRTC / STUN",               False, "sig+port",    "all"),
 }
+VPN_ABUSE_CATEGORIES = ("smtp", "portscan")
+VPN_UPLOAD_DEFAULT_MBIT = 100
+VPN_UPLOAD_MAX_MBIT = (2**32 - 1) // 125000
 
 P2P_ACTIONS = ("block", "direct", "iface", "exit")
 
@@ -7111,7 +7114,7 @@ def block_catalog(panel_settings):
             ov = {}
         out[cid] = {"id": cid, "label": label, "kind": "mechanism",
                     "default_on": ov.get("default_on", default_on), "enabled": ov.get("enabled", True),
-                    "detect": detect, "modes": modes}
+                    "detect": detect, "modes": modes, **({"vpn_wide": True} if cid in VPN_ABUSE_CATEGORIES else {})}
     for cid, ov in stored.items():
         if cid in out or not isinstance(ov, dict) or not ov.get("label"):
             continue
@@ -9538,6 +9541,7 @@ PANEL_SETTINGS_DEFAULTS = {
     "infinite_history": True,
     "history_resolution": 3600,
     "show_node_lans": True,
+    "vpn_upload_mbit": VPN_UPLOAD_DEFAULT_MBIT,
     "mesh_mode": "auto",
     "reserved": {"mesh_subnet": "10.255.0.0/16", "mesh_port_base": 9999, "port_span": 100, "iface_prefix": "swg_"},
     "advanced": {"node_stale_ms": 30000, "peer_grace_ms": 60000, "geo_ttl_days": 3},
@@ -14658,6 +14662,7 @@ def api(method, path, qs, body, deps):
                         **({"static_exit_supported": True} if static_exit_supported(snap) else {}),
                         **({"cascade_paths_supported": True} if _cascade_report(snap).get("v") in (1, 2) else {}),
                         **({"cascade_failover_supported": True} if _cascade_report(snap).get("v") == 3 else {}),
+                        "vpn_abuse": snap.get("vpn_abuse") is True,
                         "cascade_status": (deps.get("cascade_status") or {}).get(nid) or {},
                         "exit_candidates": [dict(x, offerable=(w is None), why_not=(w or ""))
                                             for x, w in ((x, _exr(x.get("name")))
@@ -14959,6 +14964,12 @@ def api(method, path, qs, body, deps):
             cur["history_resolution"] = _hr if _hr in LEDGER_STEPS else LEDGER_STEP_DEFAULT
         if "show_node_lans" in incoming:
             cur["show_node_lans"] = incoming["show_node_lans"] is not False
+        if "vpn_upload_mbit" in incoming:
+            rate = incoming["vpn_upload_mbit"]
+            if type(rate) is not int or not 0 <= rate <= VPN_UPLOAD_MAX_MBIT:
+                return 400, {"ok": False, "code": "bad_request",
+                             **perr("Enter a whole upload rate from 0 to {v1} Mbit/s.", v1=VPN_UPLOAD_MAX_MBIT)}
+            cur["vpn_upload_mbit"] = rate
         if "scan_allow" in incoming:
             _raw = incoming["scan_allow"]
             _items = _raw if isinstance(_raw, list) else re.split(r"[\s,]+", str(_raw or ""))
@@ -19878,6 +19889,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "list_manifest": _list_manifest,
                                           "cidrs": my_plan.get("cidrs") or {},
                                           "mech": _blk_mech,
+                                          "vpn_upload_mbit": _ps.get("vpn_upload_mbit", VPN_UPLOAD_DEFAULT_MBIT),
                                           **({"scan_allow": _ps.get("scan_allow")} if _ps.get("scan_allow") else {}),
                                           **({"allow": list(_nb_names)}
                                              if (_nb_names := block_allow_split(_ps)[0])

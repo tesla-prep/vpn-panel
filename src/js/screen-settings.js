@@ -433,6 +433,11 @@ export function PanelSettingsScreen() {
   const logMbPDirty = () => logMbP !== String(ps.log_mb_panel || 100);
   const [showLans, setShowLans] = useState(ps.show_node_lans !== false);
   const [scanAllow, setScanAllow] = useState((ps.scan_allow || []).join("\n"));
+  const [vpnUpload, setVpnUpload] = useState(String(ps.vpn_upload_mbit ?? 100));
+  const vpnUploadMax = Math.floor(0xffffffff / 125000);
+  const vpnUploadDirty = () => vpnUpload !== String(ps.vpn_upload_mbit ?? 100);
+  const vpnUploadError = () => !/^\d+$/.test(vpnUpload) || Number(vpnUpload) > vpnUploadMax
+    ? T("Enter a whole upload rate from 0 to {v1} Mbit/s.", { v1: vpnUploadMax }) : "";
   const normScanAllow = s => [...new Set(String(s || "").split(/[\s,]+/).filter(Boolean).map(t => (t.includes("/") || t.includes(":")) ? t : t + "/32"))];
   const [blockAllow, setBlockAllow] = useState((ps.block_allow || []).join("\n"));
   const [pok, setPok] = useState((ps.p2p_portok || P2P_PORTOK_DEFAULT).join(", "));
@@ -689,6 +694,7 @@ export function PanelSettingsScreen() {
   const nv = (nid, f) => (nodeEdits[nid] || nFields((Store.nodes || []).find(n => n.id === nid) || {}))[f];
   const [saved, setSaved] = useState(0);
   const save = async () => {
+    if (vpnUploadError()) return setMsg({ ok: false, t: vpnUploadError() });
     try {
     if (SECTIONS.some(([s]) => glDirty(s))) {
       const dirtySecs = SECTIONS.filter(([s]) => glDirty(s)), secLabel = Object.fromEntries(SECTIONS);
@@ -715,6 +721,7 @@ export function PanelSettingsScreen() {
         top_destinations: Math.max(1, Math.min(50, parseInt(topDest) || 10)),
         show_node_lans: showLans,
         scan_allow: normScanAllow(scanAllow),
+        ...(vpnUploadDirty() ? { vpn_upload_mbit: Number(vpnUpload) } : {}),
         block_allow: normBlockAllow(blockAllow),
         ...(pokDirty() ? { p2p_portok: (r => !r.bad.length && portokSame(r.list, P2P_PORTOK_DEFAULT) ? null : pok)(portokRead(pok)) } : {}),
         mesh_mode: meshMode,
@@ -790,6 +797,7 @@ export function PanelSettingsScreen() {
     setMsg(null); setSaved(Date.now() + 4000);
     await Store.poll();
     setScanAllow((((Store.panelSettings) || {}).scan_allow || []).join("\n"));
+    setVpnUpload(String(Store.panelSettings?.vpn_upload_mbit ?? 100));
     setBlockAllow((((Store.panelSettings) || {}).block_allow || []).join("\n"));
     setPok((((Store.panelSettings) || {}).p2p_portok || P2P_PORTOK_DEFAULT).join(", "));
     const fresh = Object.fromEntries((Store.nodes || []).map(n => [n.id, nFields(n)]));
@@ -817,6 +825,7 @@ export function PanelSettingsScreen() {
     if (histRes !== String(ps.history_resolution || 3600)) out.push(T("History resolution → {v1}, from the next day", { v1: histResLabel(+histRes) }));
     if (showLans !== (ps.show_node_lans !== false)) out.push(showLans ? T("Node local networks — shown in the panel") : T("Node local networks — hidden, and closed on every node"));
     if (normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",")) out.push(T("Port-scan guard — trusted sources updated"));
+    if (vpnUploadDirty()) out.push(T("VPN upload limit → {v1} Mbit/s", { v1: vpnUpload }));
     if (nbDirty()) out.push(T("Never-block list updated"));
     if (pokDirty()) out.push(T("Ports the torrent filter never cuts — updated"));
     if (meshMode !== (ps.mesh_mode || "auto")) out.push(T("Mesh links — {v1}", { v1: meshModeLabel(meshMode, ps.mesh_auto_max) }));
@@ -953,7 +962,7 @@ const sectionLabel = k => ({
     sec === "subs" ? (subsOn !== !!subCfg.enabled || autoGen !== !!subCfg.auto_generate || JSON.stringify([...subLangs].sort()) !== JSON.stringify([...(subLangCfg.enabled || ["en"])].sort()) || subLangDef !== (subLangCfg.default || "en")) :
     sec === "display" ? (dispDirty() || tzDirty() || dataDirty()) :
     sec === "logs" ? (logDirty() || logMbPDirty()) :
-    sec === "mesh" ? (showLans !== (ps.show_node_lans !== false) || normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",")) :
+    sec === "mesh" ? (showLans !== (ps.show_node_lans !== false) || normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",") || vpnUploadDirty()) :
     sec === "links" ? (rsvSubnet !== (rsv.mesh_subnet || "10.255.0.0/16") || rsvPort !== String(rsv.mesh_port_base || 9999) || rsvPrefix !== (rsv.iface_prefix || "swg_") || !eq(meshTpl(awgSet ? awg : {}), meshTpl(ps.mesh_awg)) || meshMode !== (ps.mesh_mode || "auto") || meshGen !== (ps.mesh_awg_gen || DEFAULT_AWG_GEN)) : false;
   const secDirty = sec => glDirty(sec) || (SECF[sec] ? (Store.nodes || []).some(n => nodeDirty(n.id, sec)) : false);
   const badgeDirty = nid => nid === "" ? glDirty(section) : nodeDirty(nid, section);
@@ -1559,6 +1568,14 @@ const sectionLabel = k => ({
             </div>`)}
             ${!(Store.nodes || []).some(n => (n.lans || []).length) ? html`<p class="hint" style="margin:0">${T("No node reports sitting on a private network.")}</p>` : null}
           </div>
+          <div class="seclabel lanfleet-head"><span>${T("VPN abuse protection")}</span></div>
+          <p class="hint" style="margin:0 0 8px">${T("Every updated node blocks outbound TCP 25 and checks new VPN connections for scans.")}</p>
+          <div class="field"><label for="vpn-upload-limit">${T("VPN upload limit (Mbit/s)")}</label>
+            <input id="vpn-upload-limit" class="mono" type="number" min="0" max=${vpnUploadMax} step="1"
+              value=${vpnUpload} onInput=${e => setVpnUpload(e.target.value)}/>
+            <div class="hint">${T("Per client IP on each node. Enter 0 for unlimited upload.")}</div>
+            ${vpnUploadError() ? html`<div class="hint err">${vpnUploadError()}</div>` : null}
+          </div>
           <div class="seclabel lanfleet-head"><span>${T("Trusted sources")}</span></div>
           <p class="hint" style="margin:0 0 8px">${T("Addresses the port-scan guard never flags. A management box that reaches many servers looks like a scanner to it — name it here to leave it alone. One IP or range a line; a bare IP means that one host. Everything else is still checked.")}</p>
           <textarea class="ta" rows="3" spellcheck="false" autocomplete="off" placeholder="10.0.0.0/24&#10;198.51.100.7" value=${scanAllow} onInput=${e => setScanAllow(e.target.value)}></textarea>
@@ -1568,7 +1585,7 @@ const sectionLabel = k => ({
           <span class="grow"></span>
           <button class="btn btn-ghost btn-dismiss" onClick=${leaveSettings}>${T("Back")}</button>
           ${isMobile() && section ? html`<button class="btn btn-ghost m-setmenu" onClick=${() => { setSection(null); window.scrollTo(0, 0); }}>${T("Open menu")}</button>` : null}
-          ${html`<button class="btn btn-primary" disabled=${!!secErr() || !anyDirty} title=${secErr() || (!anyDirty ? T("No changes to save") : "")} onClick=${confirmSave}>${T("Save")}</button>`}</div>
+          ${html`<button class="btn btn-primary" disabled=${!!secErr() || !!vpnUploadError() || !anyDirty} title=${secErr() || vpnUploadError() || (!anyDirty ? T("No changes to save") : "")} onClick=${confirmSave}>${T("Save")}</button>`}</div>
       </div>
     </div>
   </div>`;
