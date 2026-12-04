@@ -9542,6 +9542,7 @@ PANEL_SETTINGS_DEFAULTS = {
     "history_resolution": 3600,
     "show_node_lans": True,
     "vpn_upload_mbit": VPN_UPLOAD_DEFAULT_MBIT,
+    "vpn_dpi": "standard",
     "mesh_mode": "auto",
     "reserved": {"mesh_subnet": "10.255.0.0/16", "mesh_port_base": 9999, "port_span": 100, "iface_prefix": "swg_"},
     "advanced": {"node_stale_ms": 30000, "peer_grace_ms": 60000, "geo_ttl_days": 3},
@@ -9703,7 +9704,8 @@ _SNAP_SHAPE = {
     **dict.fromkeys(("iface_drops", "mesh_health"), (dict, dict)),
     "endpoint_host": (str, None),
     "udp_listen": (list, int),
-    **dict.fromkeys(("cascade_paths", "iface_key_sealed", "ip_forward", "rp_filter", "static_egress", "wdtt_key_sealed"), (dict, None)),
+    **dict.fromkeys(("cascade_paths", "iface_key_sealed", "ip_forward", "rp_filter", "static_egress", "vpn_dpi",
+                     "wdtt_key_sealed"), (dict, None)),
 }
 _SNAP_SAID = set()
 
@@ -14574,6 +14576,10 @@ def api(method, path, qs, body, deps):
                                         for lst in _node_block_lists(c)
                                         for prs in _block_feeds(_nb_bc[0], _nb_bc[1], nid, c.get("routing_mode") or "kernel", lst)[0].values()
                                         for sid, t in prs))
+            dpi = panel_settings.get("vpn_dpi", "standard")
+            dpi_report = snap.get("vpn_dpi") or {}
+            if snap and dpi != "off" and not (dpi_report.get("mode") == dpi and dpi_report.get("ready") is True):
+                _iss.append(perr("VPN DPI is not ready on this node."))
             conflicts = (deps.get("exit_policy_conflicts") or {}).get(nid)
             if conflicts:
                 _iss.append(perr("Conflicting exit policies or addresses for {v1} — traffic through that exit is blocked.",
@@ -14663,6 +14669,7 @@ def api(method, path, qs, body, deps):
                         **({"cascade_paths_supported": True} if _cascade_report(snap).get("v") in (1, 2) else {}),
                         **({"cascade_failover_supported": True} if _cascade_report(snap).get("v") == 3 else {}),
                         "vpn_abuse": snap.get("vpn_abuse") is True,
+                        "vpn_dpi": dpi_report,
                         "cascade_status": (deps.get("cascade_status") or {}).get(nid) or {},
                         "exit_candidates": [dict(x, offerable=(w is None), why_not=(w or ""))
                                             for x, w in ((x, _exr(x.get("name")))
@@ -14970,6 +14977,11 @@ def api(method, path, qs, body, deps):
                 return 400, {"ok": False, "code": "bad_request",
                              **perr("Enter a whole upload rate from 0 to {v1} Mbit/s.", v1=VPN_UPLOAD_MAX_MBIT)}
             cur["vpn_upload_mbit"] = rate
+        if "vpn_dpi" in incoming:
+            mode = incoming["vpn_dpi"]
+            if mode not in ("off", "standard", "strict"):
+                return 400, {"ok": False, "code": "bad_request", **perr("Choose a valid VPN DPI mode.")}
+            cur["vpn_dpi"] = mode
         if "scan_allow" in incoming:
             _raw = incoming["scan_allow"]
             _items = _raw if isinstance(_raw, list) else re.split(r"[\s,]+", str(_raw or ""))
@@ -19890,6 +19902,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "cidrs": my_plan.get("cidrs") or {},
                                           "mech": _blk_mech,
                                           "vpn_upload_mbit": _ps.get("vpn_upload_mbit", VPN_UPLOAD_DEFAULT_MBIT),
+                                          "vpn_dpi": _ps.get("vpn_dpi", "standard"),
                                           **({"scan_allow": _ps.get("scan_allow")} if _ps.get("scan_allow") else {}),
                                           **({"allow": list(_nb_names)}
                                              if (_nb_names := block_allow_split(_ps)[0])

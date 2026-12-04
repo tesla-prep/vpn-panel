@@ -5065,6 +5065,10 @@ VPN_ABUSE_CLEAR = 0xffffffff ^ VPN_ABUSE_BIT
 VPN_UPLOAD_DEFAULT_MBIT = 100
 VPN_UPLOAD_MAX_MBIT = (2**32 - 1) // 125000
 _MECH_ON = {"ready": False}
+DPI_QUEUE = 1
+DPI_KNOWN, DPI_TORRENT, DPI_UNKNOWN, DPI_PROBED = 0x01000000, 0x00800000, 0x00400000, 0x00200000
+DPI_KNOWN_FLOW, DPI_TORRENT_FLOW, DPI_PROBED_FLOW = 124, 125, 126
+_DPI = {"mode": "off", "worker": None}
 
 SCAN_PORTS = ("tcp . 22", "tcp . 2222", "tcp . 23", "tcp . 3389", "tcp . 5900", "tcp . 5901", "tcp . 445",
               "tcp . 139", "tcp . 135", "tcp . 1433", "tcp . 3306", "tcp . 5432", "tcp . 6379", "tcp . 27017",
@@ -5074,7 +5078,7 @@ SCAN_B = 15
 SCAN_WIN_S = 3600
 
 
-def _mech_rules(quic, scan_allow, upload_mbit):
+def _mech_rules(quic, scan_allow, upload_mbit, dpi="off"):
     table = MECH_NFT_TABLE
     lines = [f"table inet {table} {{}}", f"delete table inet {table}", f"table inet {table} {{",
              "  counter smtp_drop {}", "  counter scan_drop {}", "  counter new_flow_drop {}",
@@ -5092,8 +5096,7 @@ def _mech_rules(quic, scan_allow, upload_mbit):
     if upload_mbit:
         lines.append("  set upload { type ipv4_addr; flags dynamic,timeout; size 65535; }")
     lines += [f"  chain pre {{ type filter {MECH_HOOK}; policy accept;",
-              f"    meta mark & {VPN_ABUSE_BIT:#x} != 0 jump vpn",
-              f"    meta mark & {VPN_ABUSE_BIT:#x} != 0 meta mark set meta mark & {VPN_ABUSE_CLEAR:#x}"]
+              f"    meta mark & {VPN_ABUSE_BIT:#x} != 0 jump vpn"]
     if quic:
         lines.append("    ip saddr { " + ", ".join(quic) + " } fib daddr type != local udp dport 443 counter name quic_drop drop")
     lines += ["  }", "  chain vpn {",
@@ -5115,11 +5118,33 @@ def _mech_rules(quic, scan_allow, upload_mbit):
               f" update @scan_hits {{ ip saddr timeout {SCAN_WIN_S}s limit rate over {SCAN_B}/hour burst {SCAN_B} packets }}"
               " add @scan_banned { ip saddr timeout 600s } update @scan_flagged { ip saddr timeout 600s }"
               " counter name scan_drop drop",
-              "  }", "}"]
+              "  }"]
+    if dpi != "off":
+        request = f"meta mark & {VPN_ABUSE_BIT:#x} != 0"
+        verdict_bits = DPI_KNOWN | DPI_TORRENT | DPI_UNKNOWN | DPI_PROBED
+        clear = VPN_ABUSE_CLEAR ^ verdict_bits
+        lines += ["  counter dpi_torrent {}", "  counter dpi_unknown {}",
+                  "  chain dpi_input { type filter hook prerouting priority mangle - 9; policy accept;",
+                  f"    {request} meta mark set meta mark & {0xffffffff ^ verdict_bits:#x}",
+                  f"    {request} ct label {DPI_TORRENT_FLOW} counter name dpi_torrent drop",
+                  f"    {request} ct label {DPI_KNOWN_FLOW} return"]
+        if dpi == "standard":
+            lines.append(f"    {request} ct label {DPI_PROBED_FLOW} return")
+        lines += [f"    {request} meta l4proto {{ tcp, udp }} queue num {DPI_QUEUE}", "  }",
+                  "  chain dpi_verdict { type filter hook prerouting priority mangle - 8; policy accept;",
+                  f"    {request} meta mark & {DPI_TORRENT:#x} != 0 ct label set ct label | {DPI_TORRENT_FLOW} counter name dpi_torrent drop",
+                  f"    {request} meta mark & {DPI_UNKNOWN:#x} != 0 counter name dpi_unknown drop",
+                  f"    {request} meta mark & {DPI_KNOWN:#x} != 0 ct label set ct label | {DPI_KNOWN_FLOW}",
+                  f"    {request} meta mark & {DPI_PROBED:#x} != 0 ct label set ct label | {DPI_PROBED_FLOW}",
+                  f"    {request} meta mark set meta mark & {clear:#x}", "  }"]
+    else:
+        lines += ["  chain finish { type filter hook prerouting priority mangle - 8; policy accept;",
+                  f"    meta mark & {VPN_ABUSE_BIT:#x} != 0 meta mark set meta mark & {VPN_ABUSE_CLEAR:#x}", "  }"]
+    lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def _ensure_mech_block(mech, res, scan_allow=(), upload_mbit=VPN_UPLOAD_DEFAULT_MBIT):
+def _ensure_mech_block(mech, res, scan_allow=(), upload_mbit=VPN_UPLOAD_DEFAULT_MBIT, dpi="off"):
     _MECH_ON["ready"] = False
     try:
         have = run(["nft", "-t", "list", "table", "inet", MECH_NFT_TABLE])
@@ -5127,13 +5152,15 @@ def _ensure_mech_block(mech, res, scan_allow=(), upload_mbit=VPN_UPLOAD_DEFAULT_
         allowed = _collapse4(scan_allow)
         if type(upload_mbit) is not int or not 0 <= upload_mbit <= VPN_UPLOAD_MAX_MBIT:
             upload_mbit = VPN_UPLOAD_DEFAULT_MBIT
-        body = _mech_rules(quic, allowed, upload_mbit)
+        body = _mech_rules(quic, allowed, upload_mbit, dpi)
         sig = hashlib.sha256(body.encode()).hexdigest()
         sigf = os.path.join(GEO_DIR, ".mech.sig")
         cur = ""
         with contextlib.suppress(OSError):
             cur = open(sigf).read().strip()
         if (have.returncode == 0 and cur == sig and "jump vpn" in have.stdout
+                and (dpi == "off" or (re.search(rf"\bqueue (?:num|to) {DPI_QUEUE}$", have.stdout, re.M)
+                                      and "chain dpi_verdict" in have.stdout))
                 and re.search(r'counter name "?smtp_drop"? drop', have.stdout)):
             _MECH_ON["ready"] = True
             return
@@ -5149,6 +5176,41 @@ def _ensure_mech_block(mech, res, scan_allow=(), upload_mbit=VPN_UPLOAD_DEFAULT_
             res["errors"].append("mech block: " + ((result.stderr or "").strip() or "nft load failed")[:160])
     except Exception as e:
         res["errors"].append("mech block: " + str(e)[:120])
+
+
+def _dpi_ready():
+    worker = _DPI["worker"]
+    return worker is not None and worker.poll() is None
+
+
+def _ensure_dpi(mode, res):
+    old = _DPI["worker"]
+    if mode == _DPI["mode"] and (mode == "off" or _dpi_ready()):
+        return
+    _DPI.update(mode=mode, worker=None)
+    if old and old.poll() is None:
+        old.kill()
+        old.wait()
+    if mode == "off":
+        return
+    from select import select
+    binary = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swg-dpi")
+    p = None
+    try:
+        p = subprocess.Popen([binary, str(DPI_QUEUE), mode,
+                              *map(hex, (DPI_KNOWN, DPI_TORRENT, DPI_UNKNOWN, DPI_PROBED))],
+                             stdout=subprocess.PIPE)
+        if not select([p.stdout], [], [], 4)[0] or p.stdout.readline() != b"ready\n":
+            raise RuntimeError("packet queue could not be opened")
+        _DPI["worker"] = p
+    except (OSError, RuntimeError) as e:
+        if p:
+            p.kill()
+            p.wait()
+        res["errors"].append("DPI: " + str(e)[:160])
+    finally:
+        if p:
+            p.stdout.close()
 
 
 def _retire_swgp(res):
@@ -8973,6 +9035,10 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
                       close_access=None):
     res = {"changed": 0, "errors": []}
     plan = plan or {}
+    dpi = (smart or {}).get("vpn_dpi", "off")
+    if dpi not in ("off", "standard", "strict"):
+        dpi = "standard"
+    p2p = (smart or {}).get("p2p") if dpi == "off" else None
     fwd = plan.get("forward") or []
     exit_ = plan.get("exit") or []
     devexit = _cascade_device_exits(plan)
@@ -9050,12 +9116,12 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
                     for e in origins if e.get("probe"))
     static = [dict(e, via_iface=e["dev"], _noroute=_withheld(e["dev"])) for e in static_entries if e.get("dev")]
     arr_exit += static
-    _pe = _p2p_entry((smart or {}).get("p2p")) if ((smart or {}).get("p2p") or {}).get("action") == "route" else None
+    _pe = _p2p_entry(p2p) if (p2p or {}).get("action") == "route" else None
     if _pe:
         arr_exit = arr_exit + [{"subnet": "", "category": "p2p", "action": "exit", "via_iface": _pe["via_iface"],
                                 "table": int(_pe["table"]), "gw": _dxgw.get(_pe["via_iface"], ""),
                                 "_noroute": _withheld(_pe["via_iface"])}]
-    _pi = (smart or {}).get("p2p") if isinstance((smart or {}).get("p2p"), dict) else {}
+    _pi = p2p if isinstance(p2p, dict) else {}
     if _pi.get("action") == "iface":
         for _ie in _p2p_iface_entries(_pi)[0]:
             arr_exit = arr_exit + [{"subnet": "", "category": "p2p", "action": "exit", "via_iface": _ie["via_iface"],
@@ -9255,12 +9321,15 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     else:
         _ensure_sni_router(None, [], res)
     _ensure_doh_block([], sorted(_doh_mech), res)
+    if close_access and (dpi != _DPI["mode"] or (dpi != "off" and not _dpi_ready())):
+        close_access()
+    _ensure_dpi(dpi, res)
     _ensure_mech_block(_mech, res, scan_allow=(smart or {}).get("scan_allow") or (),
-                       upload_mbit=(smart or {}).get("vpn_upload_mbit", VPN_UPLOAD_DEFAULT_MBIT))
+                       upload_mbit=(smart or {}).get("vpn_upload_mbit", VPN_UPLOAD_DEFAULT_MBIT), dpi=dpi)
     res["access_ready"] = not res["errors"]
-    _ensure_p2p((smart or {}).get("p2p"), _mech, node_cfg, res,
+    _ensure_p2p(p2p, _mech if dpi == "off" else {}, node_cfg, res,
                 portok=(smart or {}).get("p2p_portok"),
-                fwd=(smart or {}).get("p2p_fwd"))
+                fwd=(smart or {}).get("p2p_fwd") if dpi == "off" else None)
     _ensure_p2pfwd(_P2P["fwd"], node_cfg, res)
     if paths_ok and incoming and res["access_ready"]:
         path_live = _cascade_live_sig({str(e["table"]) for e in incoming})
@@ -9816,8 +9885,11 @@ def _block_activity():
                             for entry in json.loads(counters_json.stdout)["nftables"] if (c := entry.get("counter"))}
             activity = out.setdefault("*", {})
             activity["mech"] = sum(counters[name][0] for name in ("smtp_drop", "quic_drop") if name in counters)
-            activity.update({name: counters[name][0] for name in ("smtp_drop", "scan_drop", "new_flow_drop", "upload_drop")
+            activity.update({name: counters[name][0] for name in
+                             ("smtp_drop", "scan_drop", "new_flow_drop", "upload_drop", "dpi_torrent", "dpi_unknown")
                              if name in counters})
+            if "dpi_torrent" in counters:
+                activity["torrent"] = activity.get("torrent", 0) + counters["dpi_torrent"][0]
         with contextlib.suppress(Exception):
             flagged = run(["nft", "list", "set", "inet", MECH_NFT_TABLE, "scan_flagged"]).stdout or ""
             elements = re.search(r"elements = \{([^}]*)\}", flagged)
@@ -9997,7 +10069,7 @@ def _vpn_access_nft(clients, client_ips, links, transit, probes, active_links, c
               f"    iifname @mesh iifname . ip saddr @transit_src tcp dport 443 {mark_flow} return",
               f"    iifname @mesh iifname . ip saddr @transit_src ip daddr {S5X_DNS} udp dport 53 {mark_flow} return",
               "    iifname @mesh counter drop", "  }",
-              "  chain require_filter { type filter hook prerouting priority mangle - 9; policy accept;",
+              "  chain require_filter { type filter hook prerouting priority mangle - 7; policy accept;",
               f"    {pending_abuse} counter drop", "  }",
               "  chain forwarding { type filter hook forward priority filter + 2; policy accept;",
               "    iifname @mesh oifname @mesh counter drop"]
@@ -11614,6 +11686,7 @@ def build_snapshot(node_cfg, online_max, last_samples, now=None):
     snap["exit_kinds"] = list(EXIT_KINDS)
     snap["static_egress"] = {"v": 1, **{k: _STATIC_EGRESS[k] for k in ("active", "blocked", "ready")}}
     snap["vpn_abuse"] = _MECH_ON["ready"]
+    snap["vpn_dpi"] = {"mode": _DPI["mode"], "ready": _dpi_ready() and _MECH_ON["ready"]}
     snap["cascade_paths"] = {"v": 3, "ready": _CASCADE_PATHS["ready"], "clients_ready": _CASCADE_PATHS["clients_ready"],
                              "health": dict(_CASCADE_PATHS["health"])}
     if hcfg.get("enabled", True):
@@ -15773,6 +15846,7 @@ def main():
                                     or sp["stopped"] or sa["started"] or ri["changed"])
                 _route_moved = _route_sig != last_desired_sig
                 if (_route_sig != last_route_sig or _iface_churn or _routed_devs_moved()
+                        or (_DPI["mode"] != "off" and not _dpi_ready())
                         or (time.time() - last_route_t) >= ROUTING_RECONCILE_EVERY_S):
                     _routing_why = ("route_sig" if _route_sig != last_route_sig else "iface_churn" if _iface_churn
                                     else "timer" if (time.time() - last_route_t) >= ROUTING_RECONCILE_EVERY_S else "devs_moved")

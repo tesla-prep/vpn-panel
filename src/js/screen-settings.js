@@ -434,6 +434,8 @@ export function PanelSettingsScreen() {
   const [showLans, setShowLans] = useState(ps.show_node_lans !== false);
   const [scanAllow, setScanAllow] = useState((ps.scan_allow || []).join("\n"));
   const [vpnUpload, setVpnUpload] = useState(String(ps.vpn_upload_mbit ?? 100));
+  const [vpnDpi, setVpnDpi] = useState(ps.vpn_dpi || "standard");
+  const vpnDpiDirty = () => vpnDpi !== (ps.vpn_dpi || "standard");
   const vpnUploadMax = Math.floor(0xffffffff / 125000);
   const vpnUploadDirty = () => vpnUpload !== String(ps.vpn_upload_mbit ?? 100);
   const vpnUploadError = () => !/^\d+$/.test(vpnUpload) || Number(vpnUpload) > vpnUploadMax
@@ -722,6 +724,7 @@ export function PanelSettingsScreen() {
         show_node_lans: showLans,
         scan_allow: normScanAllow(scanAllow),
         ...(vpnUploadDirty() ? { vpn_upload_mbit: Number(vpnUpload) } : {}),
+        ...(vpnDpiDirty() ? { vpn_dpi: vpnDpi } : {}),
         block_allow: normBlockAllow(blockAllow),
         ...(pokDirty() ? { p2p_portok: (r => !r.bad.length && portokSame(r.list, P2P_PORTOK_DEFAULT) ? null : pok)(portokRead(pok)) } : {}),
         mesh_mode: meshMode,
@@ -798,6 +801,7 @@ export function PanelSettingsScreen() {
     await Store.poll();
     setScanAllow((((Store.panelSettings) || {}).scan_allow || []).join("\n"));
     setVpnUpload(String(Store.panelSettings?.vpn_upload_mbit ?? 100));
+    setVpnDpi(Store.panelSettings?.vpn_dpi || "standard");
     setBlockAllow((((Store.panelSettings) || {}).block_allow || []).join("\n"));
     setPok((((Store.panelSettings) || {}).p2p_portok || P2P_PORTOK_DEFAULT).join(", "));
     const fresh = Object.fromEntries((Store.nodes || []).map(n => [n.id, nFields(n)]));
@@ -826,6 +830,7 @@ export function PanelSettingsScreen() {
     if (showLans !== (ps.show_node_lans !== false)) out.push(showLans ? T("Node local networks — shown in the panel") : T("Node local networks — hidden, and closed on every node"));
     if (normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",")) out.push(T("Port-scan guard — trusted sources updated"));
     if (vpnUploadDirty()) out.push(T("VPN upload limit → {v1} Mbit/s", { v1: vpnUpload }));
+    if (vpnDpiDirty()) out.push(T("VPN DPI → {v1}", { v1: vpnDpiOptions().find(o => o.value === vpnDpi)?.label }));
     if (nbDirty()) out.push(T("Never-block list updated"));
     if (pokDirty()) out.push(T("Ports the torrent filter never cuts — updated"));
     if (meshMode !== (ps.mesh_mode || "auto")) out.push(T("Mesh links — {v1}", { v1: meshModeLabel(meshMode, ps.mesh_auto_max) }));
@@ -962,7 +967,7 @@ const sectionLabel = k => ({
     sec === "subs" ? (subsOn !== !!subCfg.enabled || autoGen !== !!subCfg.auto_generate || JSON.stringify([...subLangs].sort()) !== JSON.stringify([...(subLangCfg.enabled || ["en"])].sort()) || subLangDef !== (subLangCfg.default || "en")) :
     sec === "display" ? (dispDirty() || tzDirty() || dataDirty()) :
     sec === "logs" ? (logDirty() || logMbPDirty()) :
-    sec === "mesh" ? (showLans !== (ps.show_node_lans !== false) || normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",") || vpnUploadDirty()) :
+    sec === "mesh" ? (showLans !== (ps.show_node_lans !== false) || normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",") || vpnUploadDirty() || vpnDpiDirty()) :
     sec === "links" ? (rsvSubnet !== (rsv.mesh_subnet || "10.255.0.0/16") || rsvPort !== String(rsv.mesh_port_base || 9999) || rsvPrefix !== (rsv.iface_prefix || "swg_") || !eq(meshTpl(awgSet ? awg : {}), meshTpl(ps.mesh_awg)) || meshMode !== (ps.mesh_mode || "auto") || meshGen !== (ps.mesh_awg_gen || DEFAULT_AWG_GEN)) : false;
   const secDirty = sec => glDirty(sec) || (SECF[sec] ? (Store.nodes || []).some(n => nodeDirty(n.id, sec)) : false);
   const badgeDirty = nid => nid === "" ? glDirty(section) : nodeDirty(nid, section);
@@ -1570,6 +1575,12 @@ const sectionLabel = k => ({
           </div>
           <div class="seclabel lanfleet-head"><span>${T("VPN abuse protection")}</span></div>
           <p class="hint" style="margin:0 0 8px">${T("Every updated node blocks outbound TCP 25 and checks new VPN connections for scans.")}</p>
+          <div class="field"><label>${T("VPN DPI")}</label>
+            <${Dropdown} value=${vpnDpi} onChange=${setVpnDpi} options=${vpnDpiOptions()} ariaLabel=${T("VPN DPI")}/>
+            <div class="hint">${vpnDpi === "off" ? T("Use the existing BitTorrent settings on each node.")
+              : vpnDpi === "strict" ? T("Block BitTorrent and unrecognised TCP or UDP on all ports.")
+              : T("Block BitTorrent on all ports and unrecognised TCP or UDP on ports below 1024.")}</div>
+          </div>
           <div class="field"><label for="vpn-upload-limit">${T("VPN upload limit (Mbit/s)")}</label>
             <input id="vpn-upload-limit" class="mono" type="number" min="0" max=${vpnUploadMax} step="1"
               value=${vpnUpload} onInput=${e => setVpnUpload(e.target.value)}/>
@@ -2565,6 +2576,8 @@ const P2P_OPTS = () => [
   { value: "direct", label: T("Allow, only out this server's own address") },
   { value: "iface", label: T("Each interface decides") }];
 export const p2pNotRunHere = (node, rec) => !!node && !!rec && !node.p2p_node && !!node.outdated && node.p2p_eff !== "iface" && rec.action === node.p2p_eff;
+const vpnDpiOptions = () => [{ value: "standard", label: T("dpi|Standard") },
+  { value: "strict", label: T("dpi|Strict") }, { value: "off", label: T("dpi|Off") }];
 export const P2P_HINT = () => ({
   block: T("Torrent traffic is dropped on every way out of this server: its interfaces and traffic other nodes send out through it. A torrent program on the server itself is stopped only when its handshakes are unencrypted — an encrypted one gets through. Web browsing and video calls are not affected."),
   direct: T("Torrent traffic may leave only by this server's own address — never through an exit or another node. Everything else keeps its route."),
@@ -2603,6 +2616,7 @@ function NodeEgressForm({ node, vals: v, set }) {
       const cur = p2pVal(curRec), routed = curRec.action === "dev" || curRec.action === "exit";
       const pn = node.p2p_node;
       const opts = [...P2P_OPTS(), ...p2pTargetOpts(node, exits)];
+      if (node.vpn_dpi?.ready && node.vpn_dpi.mode !== "off") return html`<div class="hint">${T("VPN DPI supersedes this node’s BitTorrent settings.")}</div>`;
       return html`<div class="field">
         <${Disclosure} title=${T("Filters & abuse")} sumCls="on" open=${p2pOpen} onToggle=${() => setP2pOpen(o => !o)}
           summary=${p2pNotRunHere(node, curRec) ? T("Torrents / P2P: {v1} — not in force on this node until it is updated", { v1: p2pLabel(curRec, exits, node) })

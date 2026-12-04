@@ -738,6 +738,8 @@ export function ifaceP2pModel(nrec, block, p2p) {
 }
 function IfaceP2p({ node, block, p2p, onPick }) {
   const nrec = (Store.nodes || []).find(n => n.id === node) || { id: node };
+  if (nrec.vpn_dpi?.ready && nrec.vpn_dpi.mode !== "off")
+    return html`<div class="hint">${T("VPN DPI applies to this interface.")}</div>`;
   const M = ifaceP2pModel(nrec, block, p2p);
   return html`<div class="field blk-p2p"><label>${T("Torrents / P2P")}</label>
     <${Dropdown} value=${M.cur} onChange=${a => onPick(...M.pick(a))} options=${M.opts}/>

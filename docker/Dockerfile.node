@@ -9,16 +9,26 @@ RUN for i in 1 2 3 4 5; do git clone --depth=1 --branch v3.1.20260812 https://gi
  && make -C amneziawg-tools/src install DESTDIR=/out PREFIX=/usr WITH_BASHCOMPLETION=no WITH_SYSTEMDUNITS=no WITH_WGQUICK=yes \
  && test -x /out/usr/bin/awg && test -x /out/usr/bin/awg-quick
 
-FROM ${BASE_REGISTRY}/python:3.12-slim
+FROM ${BASE_REGISTRY}/python:3.12-slim-trixie AS dpi-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc libc6-dev libndpi-dev libnetfilter-queue-dev pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+COPY src/swg-dpi.c /src/swg-dpi.c
+RUN cc -std=gnu11 -O2 -Wall -Wextra -Werror -o /swg-dpi /src/swg-dpi.c \
+      $(pkg-config --cflags --libs libndpi libnetfilter_queue)
+
+FROM ${BASE_REGISTRY}/python:3.12-slim-trixie
 ARG TARGETARCH=amd64
 RUN apt-get update && apt-get install -y --no-install-recommends \
       iproute2 iptables nftables ipset dnsmasq ca-certificates procps curl util-linux wireguard-tools iputils-ping \
+      libndpi4.2t64 libnetfilter-queue1 \
  && case "$TARGETARCH" in amd64) A=x86_64;; arm64) A=aarch64;; *) A=x86_64;; esac \
  && curl -fsSL "https://download.docker.com/linux/static/stable/${A}/docker-27.3.1.tgz" -o /tmp/d.tgz \
  && tar -xzf /tmp/d.tgz -C /tmp && install /tmp/docker/docker /usr/bin/docker \
  && rm -rf /tmp/d.tgz /tmp/docker /var/lib/apt/lists/*
 COPY --from=build /out/usr/bin/awg /usr/bin/awg
 COPY --from=build /out/usr/bin/awg-quick /usr/bin/awg-quick
+COPY --from=dpi-build /swg-dpi /opt/swg-noded/swg-dpi
 WORKDIR /opt
 COPY src/swg-agent /opt/swg-agent/swg-agent
 COPY src/swg-noded /opt/swg-noded/swg-noded
