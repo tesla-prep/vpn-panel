@@ -2157,10 +2157,11 @@ def _own_tunnel_devs(node_cfg=None):
 
 def _node_lans_report(addrs, owned):
     out = []
+    nets = {(dev, ip): net for dev, ip, net in _local_addrs() or ()}
     for dev, ip in addrs:
         if dev in owned or not lan_private(ip) or any(o["ip"] == ip for o in out):
             continue
-        out.append({"ip": ip, "iface": dev})
+        out.append({"ip": ip, "iface": dev, "subnet": nets.get((dev, ip), "")})
     return out
 
 
@@ -8236,13 +8237,15 @@ def _dns_a_query(name):
             + b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + b"\x00\x00\x01\x00\x01")
 
 
-def _mapdns_a(dev, server, name, timeout=3.0, mark=None):
+def _mapdns_a(dev, server, name, timeout=3.0, mark=None, source_ip=""):
     q = _dns_a_query(name)
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         u.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
         if mark is not None:
             u.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        if source_ip:
+            u.bind((source_ip, 0))
         u.settimeout(timeout)
         u.sendto(q, (server, 53))
         d, _ = u.recvfrom(4096)
@@ -8263,7 +8266,7 @@ def _mapdns_a(dev, server, name, timeout=3.0, mark=None):
     raise OSError("mapdns: no A record for %s" % name)
 
 
-def _exit_trace(dev, mapdns=None, mark=None, timeout=10):
+def _exit_trace(dev, mapdns=None, mark=None, timeout=10, source_ip=""):
     import http.client, ssl
     class _Bound(http.client.HTTPSConnection):
         def connect(s2):
@@ -8272,8 +8275,10 @@ def _exit_trace(dev, mapdns=None, mark=None, timeout=10):
                 so.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
                 if mark is not None:
                     so.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+                if source_ip:
+                    so.bind((source_ip, 0))
                 so.settimeout(s2.timeout)
-                _a = ((_mapdns_a(dev, mapdns, s2.host, mark=mark), s2.port) if mapdns
+                _a = ((_mapdns_a(dev, mapdns, s2.host, mark=mark, source_ip=source_ip), s2.port) if mapdns
                       else socket.getaddrinfo(s2.host, s2.port, socket.AF_INET, socket.SOCK_STREAM)[0][4])
                 _t = time.monotonic()
                 so.connect(_a)
@@ -8309,7 +8314,7 @@ def _exit_reach_tls():
     return c
 
 
-def _exit_reach(dev, targets=EXIT_REACH_TARGETS, timeout=EXIT_REACH_TIMEOUT_S, mark=None):
+def _exit_reach(dev, targets=EXIT_REACH_TARGETS, timeout=EXIT_REACH_TIMEOUT_S, mark=None, source_ip=""):
     import errno
     socks, pending, asked = [], {}, False
     def _hs(t):
@@ -8334,6 +8339,8 @@ def _exit_reach(dev, targets=EXIT_REACH_TARGETS, timeout=EXIT_REACH_TIMEOUT_S, m
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, str(dev).encode())
                 if mark is not None:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+                if source_ip:
+                    s.bind((source_ip, 0))
             except OSError as e:
                 if e.errno in (errno.EPERM, errno.EACCES):
                     continue
@@ -8810,7 +8817,7 @@ def _prepare_static_guard(plan, node_cfg):
 
 CASCADE_PATH_NET = ipaddress.IPv4Network("198.18.128.0/17")
 CASCADE_PATH_NFT = "swg_cascade_paths"
-_CASCADE_PATHS = {"rules": None, "ready": [], "probes": {}, "health": {}, "seen": {},
+_CASCADE_PATHS = {"rules": None, "ready": [], "clients_ready": [], "probes": {}, "health": {}, "seen": {},
                   "next": 0, "thread": None, "results": None}
 
 
@@ -8827,7 +8834,8 @@ def _cascade_path_entries(plan):
                 address = ipaddress.IPv4Address(e["address"])
             except (KeyError, ValueError, TypeError):
                 continue
-            if address not in CASCADE_PATH_NET:
+            client = group == "incoming" and e.get("client") is True
+            if client == (address in CASCADE_PATH_NET):
                 continue
             if group == "incoming":
                 if not (_SRC_DEV_RE.fullmatch(str(e.get("iif") or "")) and re.fullmatch(r"[a-f0-9]{24}", str(e.get("key") or ""))):
@@ -8900,10 +8908,7 @@ def _ensure_cascade_path_rules(origins, incoming, links, wan, res, choices=()):
         for e in http_dns:
             lines.append(f'    iifname "{e["iif"]}" ip saddr {e["address"]} udp dport 53 dnat ip to {S5X_DNS}')
         lines.append("  }")
-    lines.append("  chain source { type nat hook postrouting priority srcnat - 5; policy accept;")
-    for e in origins:
-        lines.append(f'    meta mark {e["table"]} oifname "{e["dev"]}" ip saddr 0.0.0.0/0 snat ip to {e["address"]}')
-    lines += ["  }", "}"]
+    lines.append("}")
     body = "\n".join(lines) + "\n"
     if body == _CASCADE_PATHS["rules"] and run(["nft", "list", "table", "inet", table]).returncode == 0:
         return True
@@ -8916,10 +8921,21 @@ def _ensure_cascade_path_rules(origins, incoming, links, wan, res, choices=()):
     return False
 
 
-def _cascade_probe_config(origins):
+def _cascade_probe_config(origins, res):
     state = _CASCADE_PATHS
     wanted = {e["probe"]: (e["dev"], e["table"], e["address"], e.get("http_dns") is True) for e in origins
               if isinstance(e.get("probe"), str) and re.fullmatch(r"[a-f0-9]{24}", e["probe"])}
+    label = "lo:swgprobe"
+    listed = run(["ip", "-4", "-o", "addr", "show", "dev", "lo", "label", label])
+    current = {line.split()[3] for line in (listed.stdout or "").splitlines() if len(line.split()) >= 4}
+    expected = {address + "/32" for _, _, address, _ in wanted.values()}
+    for prefix in sorted(expected - current):
+        if run(["ip", "-4", "addr", "add", prefix, "dev", "lo", "label", label]).returncode:
+            res["errors"].append("cannot configure cascade probe source " + prefix)
+            wanted = {key: config for key, config in wanted.items() if config[2] + "/32" != prefix}
+    for prefix in sorted(current - expected):
+        if run(["ip", "-4", "addr", "del", prefix, "dev", "lo", "label", label]).returncode:
+            res["errors"].append("cannot remove cascade probe source " + prefix)
     if wanted != state["probes"]:
         for name in ("health", "seen"):
             state[name] = {key: value for key, value in state[name].items()
@@ -8948,10 +8964,10 @@ def _cascade_probe_tick():
     wanted = list(state["probes"].items())
     def probe(item):
         key, config = item
-        dev, table, _, http_proxy = config
+        dev, table, address, http_proxy = config
         try:
-            ok = (bool(_exit_trace(dev, S5X_DNS, mark=table, timeout=4).get("ip")) if http_proxy
-                  else _exit_reach(dev, mark=table) is True)
+            ok = (bool(_exit_trace(dev, S5X_DNS, mark=table, timeout=4, source_ip=address).get("ip")) if http_proxy
+                  else _exit_reach(dev, mark=table, source_ip=address) is True)
         except OSError:
             ok = False
         return key, config, ok
@@ -8978,8 +8994,9 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     selector_tables.update(e["table"] for e in guards if _cascade_selector_guard(e))
     wan = _detect_wan()
     _CASCADE_PATHS["ready"] = []
+    _CASCADE_PATHS["clients_ready"] = []
     paths_ok = _ensure_cascade_path_rules(origins, incoming, _mesh_links(node_cfg), wan, res, choices)
-    _cascade_probe_config(origins if paths_ok else ())
+    _cascade_probe_config(origins if paths_ok else (), res)
     if (origins or choices) and not paths_ok:
         origin_marks = {e["table"] for e in origins} | {mark for mark, _, _ in choices}
         def block_path(e):
@@ -9254,14 +9271,16 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
                 portok=(smart or {}).get("p2p_portok"),
                 fwd=(smart or {}).get("p2p_fwd"))
     _ensure_p2pfwd(_P2P["fwd"], node_cfg, res)
-    if paths_ok and incoming and not res["errors"]:
+    if paths_ok and incoming and res["access_ready"]:
         path_live = _cascade_live_sig({str(e["table"]) for e in incoming})
-        _CASCADE_PATHS["ready"] = sorted(e["key"] for e in incoming
-                                        if f'R|to|{e["address"]}|{e["table"]}' in path_live
-                                        and f'T|{e["table"]}|{e["address"]}|{e["iif"]}|' in path_live
-                                        and (f'R|from|{e["address"]}|{e["table"]}' in path_live
-                                             and f'T|{e["table"]}|default|{e["dev"]}|' in path_live if e["dev"]
-                                             else _safe_wan(e.get("wan_iface"), wan)))
+        ready = [e for e in incoming
+                 if f'R|to|{e["address"]}|{e["table"]}' in path_live
+                 and f'T|{e["table"]}|{e["address"]}|{e["iif"]}|' in path_live
+                 and (f'R|from|{e["address"]}|{e["table"]}' in path_live
+                      and f'T|{e["table"]}|default|{e["dev"]}|' in path_live if e["dev"]
+                      else _safe_wan(e.get("wan_iface"), wan))]
+        _CASCADE_PATHS["ready"] = sorted(e["key"] for e in ready if not e.get("client"))
+        _CASCADE_PATHS["clients_ready"] = sorted(e["key"] for e in ready if e.get("client"))
     return res
 
 
@@ -9980,7 +9999,8 @@ def _vpn_access_nft(clients, client_ips, links, transit, probes, active_links, c
             lines.append(f'    iifname "{dev}" ip saddr {peer} ip daddr {local} icmp type {{ echo-request, echo-reply }} return')
     lines += [f"    iifname @mesh iifname . ip saddr @transit_src {mark_flow} return",
               "    iifname @mesh counter drop", "  }",
-              "  chain forwarding { type filter hook forward priority filter + 2; policy accept;"]
+              "  chain forwarding { type filter hook forward priority filter + 2; policy accept;",
+              "    iifname @mesh oifname @mesh counter drop"]
     for dev, _, mark in client_paths:
         if mark:
             lines.append(f'    iifname @clients ct direction original meta mark {mark} oifname != "{dev}" counter drop')
@@ -10001,8 +10021,8 @@ def _vpn_access_nft(clients, client_ips, links, transit, probes, active_links, c
     for dev, (local, peer) in sorted(links.items()):
         if local and peer:
             lines.append(f'    oifname "{dev}" ip saddr {local} ip daddr {peer} icmp type {{ echo-request, echo-reply }} return')
-    for dev, table, http in probes:
-        scope = f'oifname "{dev}" meta skuid 0 meta mark {table}'
+    for dev, table, address, http in probes:
+        scope = f'oifname "{dev}" ip saddr {address} meta skuid 0 meta mark {table}'
         if http:
             lines.append(f"    {scope} ip daddr {S5X_DNS} udp dport 53 {mark_flow} return")
             lines.append(f"    {scope} tcp dport 443 {mark_flow} return")
@@ -10021,7 +10041,8 @@ def _apply_vpn_access(node_cfg, reply=None, routed=False):
     interface_names = set(inet_managed_ifaces(node_cfg)) | set(reply.get("desired_ifaces") or ())
     interface_names |= set(reply.get("create") or ()) | set(keyless)
     links = {dev: ("", "") for dev in _mesh_links(node_cfg)}
-    for dev, endpoint in (reply.get("mesh_access") or {}).items():
+    mesh_access = reply.get("mesh_access") or {}
+    for dev, endpoint in mesh_access.items():
         if _SRC_DEV_RE.fullmatch(dev):
             links[dev] = tuple(str(ipaddress.IPv4Address(endpoint[k])) for k in ("local", "peer"))
     clients = {dev for dev in interface_names - links.keys() if _SRC_DEV_RE.fullmatch(dev)}
@@ -10048,20 +10069,12 @@ def _apply_vpn_access(node_cfg, reply=None, routed=False):
                     client_ips.add((dev, str(ipaddress.IPv4Address(address.removesuffix("/32")))))
     plan = (reply.get("cascade") or {}) if routed else {}
     smart = (reply.get("smart") or {}) if routed else {}
-    cascade_paths = plan.get("cascade_paths")
-    origins, incoming = _cascade_path_entries(cascade_paths)
-    arrival_subnets, arrivals = _arrivals_parse(smart.get("arrivals"))
-    arrivals = [e for e in arrivals if e["action"] == "exit"]
-    arrival_tables = {e["table"] for e in arrivals}
-    for selector, default, sources in _cascade_path_choices(cascade_paths):
-        if selector in arrival_tables:
-            arrival_tables.update({default, *[target for _, _, target in sources]})
-    arrival_devs = {e["via_iface"] for e in arrivals if e["via_iface"] != CASCADE_SELECTOR_DEV}
-    arrival_devs.update(e["dev"] for e in origins if e["table"] in arrival_tables)
-    arrival_nets = [ipaddress.IPv4Network(net) for net in arrival_subnets]
+    origins, incoming = _cascade_path_entries(plan.get("cascade_paths"))
+    mesh_clients = {dev: set((mesh_access.get(dev) or {}).get("clients") or ()) for dev in active_links}
     wan = _detect_wan() if reply else ""
     transit = {(e["iif"], e["address"], e["dev"] or _safe_wan(e.get("wan_iface"), wan))
-               for e in incoming if e["iif"] in active_links}
+               for e in incoming if e["iif"] in active_links
+               and (not e.get("client") or e["address"] in mesh_clients[e["iif"]])}
     for exit_ in plan.get("exit") or ():
         dev = exit_.get("via_iface")
         if dev not in active_links or exit_.get("explicit"):
@@ -10072,9 +10085,10 @@ def _apply_vpn_access(node_cfg, reply=None, routed=False):
             out.add(_safe_wan(exit_.get("wan_iface"), wan))
         with contextlib.suppress(ValueError):
             net = ipaddress.IPv4Network(exit_["subnet"], strict=False)
-            if any(net.subnet_of(arrival) for arrival in arrival_nets):
-                out.update(arrival_devs)
-            transit.update((dev, str(net), target) for target in out if _SRC_DEV_RE.fullmatch(target))
+            for address in mesh_clients[dev]:
+                client = ipaddress.IPv4Address(address)
+                if client in net:
+                    transit.update((dev, str(client), target) for target in out if _SRC_DEV_RE.fullmatch(target))
     # A configured mesh address is reserved for link-local diagnostics, even if a legacy route includes it.
     for dev, (_, peer) in links.items():
         if peer:
@@ -10084,7 +10098,7 @@ def _apply_vpn_access(node_cfg, reply=None, routed=False):
             for entry in overlaps:
                 transit.remove(entry)
                 transit.update((dev, str(net), entry[2]) for net in ipaddress.IPv4Network(entry[1]).address_exclude(reserved))
-    probes = sorted({(e["dev"], e["table"], e.get("http_dns") is True)
+    probes = sorted({(e["dev"], e["table"], e["address"], e.get("http_dns") is True)
                      for e in origins if e.get("probe") and e["dev"] in active_links})
     paths = {(e["dev"], "", e["table"]) for e in origins if e["dev"] in links}
     for item in plan.get("forward") or ():
@@ -11599,7 +11613,8 @@ def build_snapshot(node_cfg, online_max, last_samples, now=None):
     snap["exits"] = list(_EXITS["list"])
     snap["exit_kinds"] = list(EXIT_KINDS)
     snap["static_egress"] = {"v": 1, **{k: _STATIC_EGRESS[k] for k in ("active", "blocked", "ready")}}
-    snap["cascade_paths"] = {"v": 2, "ready": _CASCADE_PATHS["ready"], "health": dict(_CASCADE_PATHS["health"])}
+    snap["cascade_paths"] = {"v": 3, "ready": _CASCADE_PATHS["ready"], "clients_ready": _CASCADE_PATHS["clients_ready"],
+                             "health": dict(_CASCADE_PATHS["health"])}
     if hcfg.get("enabled", True):
         snap["health"] = collect_health(mounts=hcfg.get("mounts"))
     snap["inet"] = sample_inet(node_cfg, now)
@@ -15681,6 +15696,8 @@ def main():
             if status == 200 and isinstance(reply.get("desired"), dict):
                 if not isinstance(reply.get("mesh_access"), dict):
                     raise RuntimeError("update the panel to supply VPN access rules")
+                if (reply.get("cascade") or {}).get("version") != 3:
+                    raise RuntimeError("update the panel to supply routed VPN exits")
                 access_sig = json.dumps([reply.get(k) for k in ("desired", "desired_ifaces", "mesh_access", "keyless_access", "create",
                                          "cascade", "smart", "node_egress", "restart", "iface_stop", "iface_start")],
                                         sort_keys=True)

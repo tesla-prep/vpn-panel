@@ -324,8 +324,8 @@ function cascadeLabel(origin, path) {
 
 function CascadeSummary({ origin, path }) {
   const status = (Store.nodes || []).find(n => n.id === origin)?.cascade_status?.[path.address];
-  const direct = { primary: T("Primary active"), backup: T("Reserve active"),
-    pending: T("Checking routes"), unavailable: T("No available direct chain") }[status?.direct];
+  const direct = { primary: T("Primary exit reachable"), backup: T("Reserve exit reachable"),
+    pending: T("Checking routes"), unavailable: T("No direct exit available") }[status?.direct];
   const detail = [direct, status?.personal_reserve ? T("Some proxy users are on reserve") : "",
     status?.personal_direct ? T("Some proxy users are using direct internet access") : ""].filter(Boolean).join(" · ");
   return html`<div class="hint rrnote">${cascadeLabel(origin, path)}${detail ? html`<div role="status">${detail}</div>` : null}</div>`;
@@ -1812,32 +1812,23 @@ export function WhoPicker({ sel, setSel, here, cell, onTyped, empty }) {
   <//>`;
 }
 
-function CascadeNodeList({ node, hops, setHops, label }) {
-  const options = (current = "") => (Store.nodes || [])
-    .filter(n => n.id !== node && (n.id === current || !hops.includes(n.id)))
-    .map(n => ({ value: n.id, label: n.name }));
+function CascadeExitPick({ node, value, onChange, label, reserve = false }) {
+  const options = [{ value: "", label: reserve ? T("No reserve exit") : T("Choose an exit node") },
+    ...(Store.nodes || []).filter(n => n.id !== node).map(n => ({ value: n.id, label: n.name }))];
+  if (value && !options.some(n => n.value === value)) options.push({ value, label: T("A node that is no longer here") });
   return html`<div class="field">
     <label>${label}</label>
-    ${hops.map((id, i) => {
-      const available = options(id);
-      if (!available.some(n => n.value === id)) available.unshift({ value: id, label: T("A node that is no longer here") });
-      return html`<div class="rs-cascade-hop" key=${id}>
-        <${Dropdown} value=${id} options=${available} ariaLabel=${T("Cascade node {v1}", { v1: i + 1 })}
-          onChange=${next => setHops(hops.map((n, j) => j === i ? next : n))}/>
-        <button type="button" class="xbtn" title=${T("Remove cascade node")} aria-label=${T("Remove cascade node")}
-          onClick=${() => setHops(hops.filter((_, j) => j !== i))}><${Ic} i="x"/></button>
-      </div>`;
-    })}
-    ${options().length ? html`<${Dropdown} value="" placeholder=${T("Add cascade node")} ariaLabel=${T("Add cascade node")}
-      options=${options()} onChange=${id => setHops([...hops, id])}/>` : null}
+    <${Dropdown} value=${value} options=${options} ariaLabel=${label} onChange=${onChange}/>
   </div>`;
 }
 
 function RuleSettingsSheet({ node, iface, row, dests, dest: dest0, mode, everyone, exitIps, directIp, onApply, nodeScope }) {
   useStore();
   const [dest, setDest] = useState(dest0);
-  const [hops, setHops] = useState(() => row.cascade?.nodes || (row.node ? [row.node] : []));
-  const [backup, setBackup] = useState(() => row.cascade?.backup || []);
+  const [primary, setPrimary] = useState(() => row.cascade?.nodes.at(-1) || row.node || "");
+  const [reserve, setReserve] = useState(() => row.cascade?.backup?.at(-1) || "");
+  const hops = primary ? [primary] : [];
+  const backup = reserve ? [reserve] : [];
   const [pool, setPool] = useState(!row.cascade || row.cascade.pool === true);
   const [proxyMode, setProxyMode] = useState(row.cascade?.proxy_mode === "direct" ? "direct" : "user");
   const isCascade = dest === "cascade";
@@ -1849,8 +1840,8 @@ function RuleSettingsSheet({ node, iface, row, dests, dest: dest0, mode, everyon
   const cascade = isCascade ? (pool ? { nodes: hops, pool: true, ...(backup.length ? { backup } : {}),
     ...(proxyMode === "direct" ? { proxy_mode: "direct" } : {}),
     ...(pathIp ? { egress_ip: pathIp } : {}), ...(pathWan ? { wan_iface: pathWan } : {}) } : row.cascade) : null;
-  const sameChain = backup.length === hops.length && backup.every((id, i) => id === hops[i]);
-  const pathBad = isCascade && (!hops.length || (backup.length && sameChain));
+  const sameExit = !!reserve && reserve === primary;
+  const pathBad = isCascade && (!primary || sameExit);
   const [aud, setAud] = useState(nodeScope && !everyone ? (row.aud || "") : "");
   const [chosen, setChosen] = useState(!nodeScope && !everyone && !!row.who);
   const [sel, setSel] = useState(() => canonWho(row.who || {}));
@@ -1879,7 +1870,7 @@ function RuleSettingsSheet({ node, iface, row, dests, dest: dest0, mode, everyon
   const here = peersOn(node, iface);
   const empty = chosen && !whoCount(sel);
   const c = whoTally(rep);
-  const apply = () => { if (empty || pBad || pathBad) return; onApply(dest, chosen ? sel : null, ips, aud, directIp !== undefined ? dip : undefined,
+  const apply = () => { if (empty || pBad || pathBad) return; onApply(dest, chosen ? sel : null, ips, isCascade && aud === "cascaded" ? "" : aud, directIp !== undefined ? dip : undefined,
     withPorts && pc ? { proto: pc.proto, list: pc.list } : null, cascade);
     dirtyRef.current = false; if (cleanRef.current) cleanRef.current(); closeModal(); };
   const count = [sel.users.length ? plural(sel.users.length, "user") : "",
@@ -1898,7 +1889,7 @@ function RuleSettingsSheet({ node, iface, row, dests, dest: dest0, mode, everyon
       const note = !addr ? "" : !addr.ips.length ? Trich("{v1} hasn't reported its addresses yet — type one it has, or leave this on Auto.", { v1: nB })
         : dRec ? (aB ? Trich("Everything {iface} sends straight out of {node} leaves as {addr}.", { iface: ifB, node: nB, addr: aB })
                      : Trich("Everything {iface} sends straight out of {node} leaves as {node}'s default address.", { iface: ifB, node: nB }))
-        : T("The address applies to direct internet access on the last node of the primary chain.");
+        : T("The address applies to direct internet access on the primary exit node.");
       return html`<div class="row2 rs-where">
         <div class="field"><label>${T("Leaves by")}</label>
           <span class="rrdest rsdest"><${Dropdown} value=${dest} onChange=${setDest} options=${dests}/></span></div>
@@ -1909,15 +1900,15 @@ function RuleSettingsSheet({ node, iface, row, dests, dest: dest0, mode, everyon
       ${note ? html`<div class="hint rs-where-note">${note}</div>` : null}
       ${addrStale ? html`<div class="hint err rs-where-note">${T("{v1} isn't reporting this address. Traffic on this rule leaves it with a source it can't receive replies on, so it goes nowhere until the address is back or you choose another.", { v1: Store.nodeName(addr.node) })}</div>` : null}`; })()}
     ${isCascade && pool ? html`
-      <${CascadeNodeList} node=${node} hops=${hops} setHops=${setHops} label=${T("Primary chain")}/>
-      <${CascadeNodeList} node=${node} hops=${backup} setHops=${setBackup} label=${T("Reserve chain (optional)")}/>
-      ${backup.length && sameChain ? html`<div class="hint err">${T("Choose a distinct backup chain without repeated nodes.")}</div>` : null}
+      <${CascadeExitPick} node=${node} value=${primary} onChange=${setPrimary} label=${T("Primary exit")}/>
+      <${CascadeExitPick} node=${node} value=${reserve} onChange=${setReserve} label=${T("Reserve exit (optional)")} reserve=${true}/>
+      ${sameExit ? html`<div class="hint err">${T("Choose a different node as the reserve exit.")}</div>` : null}
       <div class="field"><label>${T("Internet access")}</label>
         <${Dropdown} value=${proxyMode} onChange=${setProxyMode} ariaLabel=${T("Internet access")}
           options=${["user", "direct"].map(value => ({ value, label: cascadeExitLabel(value) }))}/></div>
       ${hops.length ? html`<div class="hint">${cascadeLabel(node, cascade)}</div>` : null}
       ${(Store.nodes || []).some(n => (n.id === node || hops.includes(n.id) || backup.includes(n.id)) && !n.cascade_failover_supported)
-        ? html`<div class="hint err">${T("All nodes in the cascade need an update before this route can carry traffic.")}</div>` : null}
+        ? html`<div class="hint err">${T("Update the entry node and the configured exits before using this route.")}</div>` : null}
     ` : isCascade ? html`<div class="field">
       <div class="hint">${cascadeLabel(node, cascade)}</div>
       <div class="hint">${T("Edit this chain to choose internet access and configure a reserve.")}</div>
@@ -1936,7 +1927,8 @@ function RuleSettingsSheet({ node, iface, row, dests, dest: dest0, mode, everyon
         : pc ? T("Only {ports} to this destination takes the rule — the rest goes on to the rules below.", { ports: portsLabel(pc) })
         : T("Every port. Choose TCP or UDP, or name ports, to narrow the rule.")}</div>` : null}
     <div class="field"><label>${T("For whom")}</label>
-      ${nodeScope && everyone ? html`<div class="hint">${T("All — this node's clients and traffic cascaded in")}</div>`
+      ${nodeScope && isCascade ? html`<div class="hint">${T("This node's own clients")}</div>`
+       : nodeScope && everyone ? html`<div class="hint">${T("All — this node's clients and traffic cascaded in")}</div>`
        : nodeScope ? html`<div class="dpsw netsw-share netsw-aud" role="radiogroup" aria-label=${T("For whom")}>${[["", T("aud|Everyone"), T("All — this node's clients and traffic cascaded in")],
            ["local", T("aud|Own clients"), T("This node's own clients")], ["cascaded", T("aud|Cascaded in"), T("Traffic cascaded in from other nodes")]].map(([v, l, full]) => html`<button type="button" role="radio"
         aria-checked=${aud === v} class=${aud === v ? "on" : ""} title=${full} onClick=${() => setAud(v)}>${l}</button>`)}</div>`

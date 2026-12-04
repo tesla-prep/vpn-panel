@@ -5593,6 +5593,15 @@ def is_system_iface(deps, nodes, node_id, iface):
     return str(iface).startswith(pfx) or str(iface).startswith("swg_")
 
 
+def _mesh_reserved_networks(deps, nodes):
+    values = {mesh_cfg(deps)["subnet"]}
+    values.update(node_mesh_cfg(deps, n)["subnet"] for n in nodes.values())
+    values.update(lr.get("subnet") for n in nodes.values() for lr in (n.get("links") or {}).values())
+    for value in sorted(v for v in values if isinstance(v, str)):
+        with contextlib.suppress(ValueError, TypeError):
+            yield ipaddress.ip_network(value, strict=False)
+
+
 def reserved_conflict(deps, nodes, node, subnet=None, port=None, name=None, keep=()):
     mc = node_mesh_cfg(deps, node)
     prefix = mc.get("iface_prefix") or "swg_"
@@ -5604,17 +5613,11 @@ def reserved_conflict(deps, nodes, node, subnet=None, port=None, name=None, keep
         except Exception:
             net = None
         if net is not None:
-            reserved = []
-            with contextlib.suppress(Exception):
-                reserved.append(ipaddress.ip_network(mc["subnet"], strict=False))
-            for n in (nodes or {}).values():
-                for lr in (n.get("links") or {}).values():
-                    with contextlib.suppress(Exception):
-                        ln = ipaddress.ip_network(lr.get("subnet"), strict=False)
-                        reserved.append(ln.supernet(new_prefix=16) if ln.version == 4 and ln.prefixlen > 16 else ln)
-            for rn in reserved:
+            for rn in _mesh_reserved_networks(deps, nodes or {}):
                 if net.version == rn.version and net.overlaps(rn):
                     return f"subnet overlaps the reserved system mesh range ({rn})"
+            if net.version == 4 and net.overlaps(CASCADE_PATH_NET):
+                return f"subnet overlaps the reserved cascade range ({CASCADE_PATH_NET})"
     if port is not None and str(port).strip().isdigit():
         base = mc["port_base"]; span = mc.get("port_span", 100)
         if base <= int(port) < base + span:
@@ -5639,21 +5642,26 @@ def _tunnel_networks(node):
 
 def _fleet_user_networks(deps, nodes, skip_node=None, skip_iface=None):
     snaps = deps.get("node_snaps") or {}
-    out = []
+    out = set()
     for nid, node in (nodes or {}).items():
-        snap = snaps.get(nid)
-        if snap:
-            with contextlib.suppress(Exception):
-                for ifn, m in ((node_describe(snap).get("data") or {}).get("interfaces") or {}).items():
-                    if (m or {}).get("system") or (nid == skip_node and ifn == skip_iface):
-                        continue
-                    with contextlib.suppress(Exception):
-                        out.append((nid, ifn, ipaddress.ip_network((m or {}).get("subnet") or "", strict=False)))
+        interfaces = node.get("ifaces") or {}
+        mesh = {lr.get("iface") for lr in (node.get("links") or {}).values()}
+        reported = ((snaps.get(nid) or {}).get("interfaces") or {})
+        networks = [(ifn, (info.get("meta") or {}).get("subnet")) for ifn, info in reported.items()
+                    if not (info.get("meta") or {}).get("system")]
+        networks.extend((ifn, (record.get("_lastcfg") or {}).get("subnet")) for ifn, record in interfaces.items())
+        networks.extend((ifn, req.get("subnet")) for ifn, req in (node.get("create") or {}).items()
+                        if req.get("table") != "off")
+        for ifn, value in networks:
+            if ifn in mesh or (interfaces.get(ifn) or {}).get("system") or (nid, ifn) == (skip_node, skip_iface):
+                continue
+            with contextlib.suppress(ValueError, TypeError):
+                out.add((nid, ifn, ipaddress.ip_network(value, strict=False)))
         for nm, net in _tunnel_networks(node):
             if nid == skip_node and nm.split(" (raw)")[0] == skip_iface:
                 continue
-            out.append((nid, nm, net))
-    return out
+            out.add((nid, nm, net))
+    return sorted(out, key=lambda row: (row[0], row[1], str(row[2])))
 
 
 def subnet_fleet_conflict(deps, nodes, subnet, skip_node=None, skip_iface=None):
@@ -5665,7 +5673,21 @@ def subnet_fleet_conflict(deps, nodes, subnet, skip_node=None, skip_iface=None):
         if net.version == on.version and net.overlaps(on):
             nm = ((nodes.get(nid) or {}).get("name") or nid)
             return "subnet overlaps %s on %s (%s) — interface subnets must be unique across the fleet" % (ifn, nm, on)
+    for nid, snap in (deps.get("node_snaps") or {}).items():
+        if nid not in nodes:
+            continue
+        for lan in snap.get("lans") or ():
+            with contextlib.suppress(ValueError, TypeError):
+                on = ipaddress.ip_network(lan.get("subnet") or lan.get("ip"), strict=False)
+                if net.version == on.version and net.overlaps(on):
+                    return "subnet overlaps the local network %s on %s (%s)" % (lan.get("iface"), nodes[nid].get("name") or nid, on)
     return None
+
+
+def mesh_client_subnet_conflict(deps, nodes, subnet):
+    if ipaddress.ip_network(subnet, strict=False).overlaps(CASCADE_PATH_NET):
+        return f"subnet overlaps the reserved cascade range ({CASCADE_PATH_NET})"
+    return subnet_fleet_conflict(deps, nodes, subnet)
 
 
 WDTT_RAW_PORT = 56003
@@ -9993,6 +10015,8 @@ def _validate_routing(routing, nodes, nid, custom_list_ids=(), prev=(), snap=Non
             if _aud not in (None, ""):
                 if _aud not in ROUTING_AUDS:
                     return None, "a rule's audience must be local or cascaded", _dropped_report(dropped)
+                if _aud == "cascaded" and act == "exit":
+                    return None, "Traffic from another node must leave through this exit node.", _dropped_report(dropped)
                 if cat == "all":
                     return None, "“Everything else” applies to both this node's clients and traffic cascaded in", _dropped_report(dropped)
                 out["aud"] = _aud
@@ -10050,16 +10074,16 @@ def _validate_routing(routing, nodes, nid, custom_list_ids=(), prev=(), snap=Non
 def _validate_cascade_path(path, nodes, origin, prev, paths):
     hops = path.get("nodes") if isinstance(path, dict) else None
     proxy = path.get("socks5", "") if isinstance(path, dict) else None
-    if (not isinstance(hops, list) or not hops or not all(isinstance(n, str) and n for n in hops)
-            or origin in hops or len(set(hops)) != len(hops) or not isinstance(proxy, str)):
-        return None, "Choose an ordered cascade of distinct nodes."
+    if (not isinstance(hops, list) or len(hops) != 1 or not isinstance(hops[0], str) or not hops[0]
+            or hops[0] == origin or not isinstance(proxy, str)):
+        return None, "Choose one primary exit node."
     pooled = path.get("pool") is True
     backup = path.get("backup", [])
     if (not isinstance(path.get("pool", False), bool)
-            or not isinstance(backup, list) or not all(isinstance(n, str) and n for n in backup)
-            or origin in backup or len(set(backup)) != len(backup)
+            or not isinstance(backup, list) or len(backup) > 1 or not all(isinstance(n, str) and n for n in backup)
+            or origin in backup
             or (backup and (not pooled or backup == hops)) or (pooled and proxy)):
-        return None, "Choose a distinct backup chain without repeated nodes."
+        return None, "Choose a different node as the reserve exit."
     clean = {"nodes": hops, **({"socks5": proxy} if proxy else {})}
     proxy_mode = path.get("proxy_mode", "user")
     if proxy_mode not in ("user", "direct") or ("proxy_mode" in path and not pooled):
@@ -11573,6 +11597,19 @@ def migrate_legacy_egress(deps):
         if ref in migrated and not (user.get("socks_profile") or {}).get("id"):
             user["socks_profile"] = {"id": migrated[ref], "failure": "block"}
 
+    for nid, rule, path in _configured_cascades(nodes):
+        primary = path.get("nodes") or []
+        backup = path.get("backup") or []
+        if len(primary) > 1:
+            path["nodes"] = primary[-1:]
+            rule["node"] = primary[-1]
+            nodes_changed = True
+        if backup and (len(backup) > 1 or backup[-1:] == path.get("nodes")):
+            if backup[-1:] == path.get("nodes"):
+                path.pop("backup")
+            else:
+                path["backup"] = backup[-1:]
+            nodes_changed = True
     paths = {_cascade_identity(nid, path): path["address"]
              for nid, _, path in _configured_cascades(nodes)}
 
@@ -11612,6 +11649,11 @@ def migrate_legacy_egress(deps):
                 nodes_changed = True
         default_pins = address_pins(node, "default_routing_exit_ips")
         for rule in node.get("default_routing") or ():
+            if isinstance(rule, dict) and rule.get("action") == "exit" and rule.get("aud") == "cascaded":
+                rule["action"] = "block"
+                rule.pop("node", None)
+                rule.pop("cascade", None)
+                nodes_changed = True
             convert(nid, rule, default_pins)
         for group in ("ifaces", "wdtt", "csqtt"):
             for ov in (node.get(group) or {}).values():
@@ -11669,6 +11711,36 @@ def _cascade_report(snap):
     return report if isinstance(report, dict) else {}
 
 
+def _cascade_client_sources(roster, nodes, snaps):
+    sources = {}
+    users = roster.get("users") or {}
+    keyless = {}
+    for pid, peer in (roster.get("peers") or {}).items():
+        if not isinstance(peer, dict):
+            continue
+        uid = peer.get("user_id")
+        user = users.get(uid)
+        if not isinstance(user, dict) or access_cut(peer, user):
+            continue
+        for target in peer.get("targets") or ():
+            if not isinstance(target, dict):
+                continue
+            nid, iface = target.get("node"), target.get("iface")
+            if nid not in nodes or not iface:
+                continue
+            if _is_self_contained_target(target):
+                if nid not in keyless:
+                    keyless[nid] = _keyless_index((snaps or {}).get(nid))
+                pairs, _ = keyless_sources(peer, target, keyless[nid])
+            else:
+                pairs = [(iface, target.get("ip") or "")]
+            for dev, value in pairs:
+                address = _ip4(str(value).split("/")[0])
+                if address:
+                    sources.setdefault(nid, {})[dev, address] = uid, pid
+    return sources
+
+
 def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
     plans = {}
     clients = static_exit_clients(roster or {})
@@ -11680,6 +11752,8 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
              for nid, rule, path in _configured_cascades(nodes, active=True) if rule_on(rule)}
     managed = {key: paths.pop(key) for key, (_, path) in list(paths.items()) if path.get("pool")}
     all_sources = _pool_sources(roster or {})
+    client_sources = _cascade_client_sources(roster or {}, nodes, snaps)
+    client_addresses = collections.Counter(address for sources in client_sources.values() for _, address in sources)
     pool = pool or {}
 
     def _nlist(nid):
@@ -11715,13 +11789,17 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
         if P not in _own_nets_of:
             n, out = nodes.get(P) or {}, []
             _mesh = {str((lr or {}).get("iface") or "") for lr in (n.get("links") or {}).values()}
-            for ifn, blk in ((((snaps or {}).get(P) or {}).get("interfaces")) or {}).items():
+            snap = (snaps or {}).get(P) or {}
+            for ifn, blk in (snap.get("interfaces") or {}).items():
                 meta = (blk or {}).get("meta") or {}
                 if (ifn in _mesh or str(ifn).startswith("swg_") or meta.get("system")
                         or ((n.get("ifaces") or {}).get(ifn) or {}).get("system")):
                     continue
                 with contextlib.suppress(ValueError, TypeError):
                     out.append((ifn, ipaddress.ip_network(meta.get("subnet") or "", strict=False)))
+            for lan in snap.get("lans") or ():
+                with contextlib.suppress(ValueError, TypeError):
+                    out.append((lan.get("iface") or "LAN", ipaddress.ip_network(lan.get("subnet") or lan.get("ip"), strict=False)))
             _own_nets_of[P] = out + _tunnel_networks(n)
         return _own_nets_of[P]
 
@@ -11970,55 +12048,63 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
             seen.add(k)
             sp_["devexit"].append(ent)
 
-    def _path_origin(nid, key, subnets, arrivals=None):
+    client_routes = collections.defaultdict(list)
+    variant_routes = {}
+
+    def _path_origin(nid, key, subnet, who):
         sn = slot(nid)
+        path = managed[key][1] if key in managed else (paths.get(key) or (None, {}))[1]
         if key in managed:
-            group = groups.get(key)
-            if not group:
+            if key not in groups:
                 return {"action": "block"}
-            table, choices = group
-            wire = sn.setdefault("cascade_paths", {}).setdefault("choices", {})
+            table, choices = groups[key]
             direct_paths = choices.get("", ())
-            direct = next((healthy[c] for c in direct_paths if c in healthy), None)
-            direct_state = "unavailable"
-            if direct:
-                direct_state = "primary" if direct_paths[0] in healthy else "backup"
-            elif any(c in probes and c not in probed for c in direct_paths):
-                direct_state = "pending"
-            path = managed[key][1]
+            direct = [candidate for candidate in direct_paths if candidate in healthy]
+            health = "primary" if direct and direct[0] == direct_paths[0] else "backup" if direct else "unavailable"
+            if not direct and any(c in probes and c not in probed for c in direct_paths):
+                health = "pending"
             status = sn.setdefault("pool_route_status", {}).setdefault(path["address"], {
-                "direct": direct_state, "personal_reserve": False, "personal_direct": False,
+                "direct": health, "personal_reserve": False, "personal_direct": False,
             })
-            selection = wire.setdefault(table, {"table": table, "default": direct[2] if direct else 0, "sources": {}})
-            sources = all_sources.get(nid, {}) if arrivals is None else arrivals
-            if path.get("proxy_mode") == "direct":
-                sources = {}
-            nets = [ipaddress.IPv4Network(s, strict=False) for s in subnets] if sources else []
-            for (dev, addr), (pid, allow_direct) in sources.items():
-                if not any(ipaddress.IPv4Address(addr) in net for net in nets):
-                    continue
-                variants = choices.get(pid, [])
-                selected = next((picked for candidate in variants if (picked := healthy.get(candidate))), None)
-                if selected and any(healthy.get(c) == selected for c in variants[1:2]):
+        else:
+            if key not in ready_paths:
+                return {"action": "block"}
+            target = "selector:" + key
+            table = sn["_targets"].get(target, SWG_RT_BASE + len(sn["_targets"]))
+            if table > SWG_RT_MAX:
+                return {"action": "block"}
+            sn["_targets"][target] = table
+            choices, direct, status = {}, [key], {}
+            alias, dev, route_table = ready_paths[key]
+            origins = sn.setdefault("cascade_paths", {}).setdefault("origin", [])
+            origin = {"table": route_table, "dev": dev, "address": alias}
+            if origin not in origins:
+                origins.append(origin)
+            _dx_add(sn, {"subnet": subnet, "dev": dev, "table": route_table, "scope": "cascade", "killswitch": True})
+        wire = sn.setdefault("cascade_paths", {}).setdefault("choices", {})
+        selection = wire.setdefault(table, {"table": table, "default": 0, "sources": {}})
+        allowed_users, allowed_peers = (set(_who_ids((who or {}).get(scope))) for scope in ("users", "peers"))
+        net = ipaddress.IPv4Network(subnet)
+        for (ingress, address), (uid, pid) in client_sources.get(nid, {}).items():
+            if ipaddress.IPv4Address(address) not in net or (who and uid not in allowed_users and pid not in allowed_peers):
+                continue
+            profile, fallback = all_sources.get(nid, {}).get((ingress, address), ("", False))
+            selected = direct
+            if key in managed and profile and path.get("proxy_mode") != "direct":
+                variants = choices.get(profile, [])
+                selected = [candidate for candidate in variants if candidate in healthy]
+                if selected and selected[0] in variants[1:]:
                     status["personal_reserve"] = True
-                if not selected and allow_direct and not any(candidate in probes and candidate not in probed for candidate in variants):
+                if not selected and fallback and not any(c in probes and c not in probed for c in variants):
                     selected = direct
                     if selected:
                         status["personal_direct"] = True
-                selection["sources"][dev, addr] = selected[2] if selected else 0
-            for subnet in subnets:
-                _dx_add(sn, {"subnet": subnet, "dev": CASCADE_SELECTOR_DEV, "table": table, "scope": "cascade", "killswitch": True})
-            return {"action": "exit", "via_iface": CASCADE_SELECTOR_DEV, "table": table}
-        if key not in ready_paths:
-            return {"action": "block"}
-        alias, dev, table = ready_paths[key]
-        origin = {"table": table, "dev": dev, "address": alias}
-        wire = sn.setdefault("cascade_paths", {}).setdefault("origin", [])
-        if origin not in wire:
-            wire.append(origin)
-        for subnet in subnets:
-            _dx_add(sn, {"subnet": subnet, "dev": dev, "table": table, "scope": "cascade", "killswitch": True})
-        return {"action": "exit", "via_iface": dev, "table": table}
+            # Prepare the standby alongside the preferred exit so an active path can remain in use until failback.
+            for priority, candidate in enumerate(selected):
+                route = variant_routes[candidate]
+                client_routes[route["exit"], address].append((route, selection["sources"], (ingress, address), priority))
+        _dx_add(sn, {"subnet": subnet, "dev": CASCADE_SELECTOR_DEV, "table": table, "scope": "cascade", "killswitch": True})
+        return {"action": "exit", "via_iface": CASCADE_SELECTOR_DEV, "table": table}
 
     # One mark selects the rule. The actual path mark is chosen after matching
     # the originating device, while each probe follows its own complete path.
@@ -12033,7 +12119,7 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
     for key, (origin, path) in sorted(managed.items()):
         local = slot(origin)["_targets"]
         table = SWG_RT_BASE + len(local)
-        if table > SWG_RT_MAX or _cascade_report((snaps or {}).get(origin)).get("v") != 2:
+        if table > SWG_RT_MAX or _cascade_report((snaps or {}).get(origin)).get("v") != 3:
             continue
         local["selector:" + key] = table
         choices = {}
@@ -12073,10 +12159,10 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
     for key, (nid, path) in sorted(paths.items()):
         hops = [nid, *path["nodes"]]
         alias = path["address"]
-        if counts[alias] != 1 or any(n not in nodes for n in hops):
+        if len(hops) != 2 or counts[alias] != 1 or any(n not in nodes for n in hops):
             continue
-        reports = [((snaps or {}).get(n) or {}).get("cascade_paths") or {} for n in hops]
-        if not all(isinstance(r, dict) and r.get("v") in ((2,) if path.get("probe") else (1, 2)) for r in reports):
+        reports = [_cascade_report((snaps or {}).get(n)) for n in hops]
+        if not all(r.get("v") == 3 for r in reports):
             continue
         proxy = path.get("socks5")
         profile_id = path.get("profile")
@@ -12084,7 +12170,7 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
         http_proxy = False
         if profile_id:
             profile = pool.get(profile_id)
-            if not profile or profile.get("enabled") is False or reports[-1].get("v") != 2:
+            if not profile or profile.get("enabled") is False:
                 continue
             http_proxy = profile.get("provider") == "http"
             if http_proxy and any(exit_kind_refusal((snaps or {}).get(node), "http") for node in (nid, hops[-1])):
@@ -12095,37 +12181,32 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
             dev = str(exit_cfg.get("device") or "")
             if exit_cfg.get("enabled") is False or not (dev.startswith("s5x-") and _WANIF_RE.fullmatch(dev)):
                 continue
-        links = [_link_devs(nodes, a, b) for a, b in zip(hops, hops[1:])]
-        if any(not all(link) for link in links):
+        exit_node = hops[-1]
+        first, incoming, peer_ip = _link_devs(nodes, nid, exit_node)
+        if not (first and incoming and peer_ip):
             continue
-        targets = ["cascade:" + key, *["cascade-device:" + (links[i + 1][0] if i + 1 < len(links) else dev)
-                                      for i in range(len(links))]]
-        if not path.get("probe"):
-            targets = ["cascade:" + key] * len(hops)
+        targets = ("cascade:" + key, "cascade-device:" + dev if path.get("probe") else "cascade:" + key)
         tables = [slot(n)["_targets"].get(t, SWG_RT_BASE + len(slot(n)["_targets"])) for n, t in zip(hops, targets)]
         if any(t > SWG_RT_MAX for t in tables):
             continue
-        for n, target, t in zip(hops, targets, tables):
-            slot(n)["_targets"][target] = t
+        for n, target, table in zip(hops, targets, tables):
+            slot(n)["_targets"][target] = table
         if profile_id:
-            slot(hops[-1]).setdefault("pool_profiles", set()).add(profile_id)
-        for i, (a, b, (outgoing, incoming, peer_ip)) in enumerate(zip(hops, hops[1:], links)):
-            slot(a)["allowed"][outgoing] = "0.0.0.0/0"
-            sn = slot(b)
-            table = tables[i + 1]
-            next_dev = links[i + 1][0] if i + 1 < len(links) else dev
-            x, w = (("", "") if next_dev else (path.get("egress_ip", ""), path.get("wan_iface", "")))
-            add_exit(b, alias, incoming, table, x, w, peer_ip, personal=bool(next_dev), explicit=True)
-            sn.setdefault("cascade_paths", {}).setdefault("incoming", []).append(
-                {"key": key, "address": alias, "iif": incoming, "dev": next_dev, "table": table,
-                 **({"http_dns": True} if http_proxy and i + 1 == len(links) else {}),
-                 **({"wan_iface": w} if w else {})})
-            if next_dev:
-                sn["forward"].append({"subnet": alias, "via_iface": next_dev, "table": table})
-            if next_dev and i + 1 == len(links):
-                _dx_add(sn, {"subnet": alias, "dev": next_dev, "table": table, "scope": "rule", "killswitch": True})
-        installed = all(isinstance(r.get("ready"), list) and key in r["ready"] for r in reports[1:])
-        first = links[0][0]
+            slot(exit_node).setdefault("pool_profiles", set()).add(profile_id)
+        slot(nid)["allowed"][first] = "0.0.0.0/0"
+        sn = slot(exit_node)
+        table = tables[1]
+        x, w = path.get("egress_ip", ""), path.get("wan_iface", "")
+        add_exit(exit_node, alias, incoming, table, x, w, peer_ip, personal=bool(dev), explicit=True)
+        wire = {"key": key, "address": alias, "iif": incoming, "dev": dev, "table": table,
+                **({"http_dns": True} if http_proxy else {}), **({"wan_iface": w} if w else {})}
+        sn.setdefault("cascade_paths", {}).setdefault("incoming", []).append(wire)
+        variant_routes[key] = {"wire": wire, "exit": exit_node, "origin": nid, "mark": tables[0],
+                               "egress_ip": x, "peer_ip": peer_ip}
+        if dev:
+            sn["forward"].append({"subnet": alias, "via_iface": dev, "table": table})
+            _dx_add(sn, {"subnet": alias, "dev": dev, "table": table, "scope": "rule", "killswitch": True})
+        installed = key in (reports[-1].get("ready") or ())
         if path.get("probe"):
             probes.add(key)
             report = reports[0].get("health")
@@ -12159,7 +12240,7 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
     for (nid, P, S, cat, action, dev_n, dev_p, base_p, extra, who, ports, row_id) in smart_items:
         sn = slot(nid)
         if action == "cascade":
-            entry = {**_path_origin(nid, P, [S]), "subnet": S, "category": cat}
+            entry = {**_path_origin(nid, P, S, who), "subnet": S, "category": cat}
         elif action == "exit":
             T = sn["_targets"].get(P)
             if T is None or T > SWG_RT_MAX:
@@ -12289,7 +12370,7 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
                         "arr": sorted([(sp.get("_from") or {}).get(S, ""), S] for S in subs), "dup": _dup}
         if not subs or not _arr_ok(P):
             continue
-        ents, dx = [], []
+        ents = []
         for r in _nl:
             if not isinstance(r, dict) or not rule_on(r) or r.get("aud") == "local":
                 continue
@@ -12300,34 +12381,9 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
             if not _rc:
                 continue
             cat, extra = _rc
-            if action == "exit" and r.get("cascade"):
-                key = cascade_path_key(P, r["cascade"])
-                carried = {}
-                for S in subs:
-                    from_node = (sp.get("_from") or {}).get(S)
-                    via = next(iter(_via[S]))
-                    net = ipaddress.IPv4Network(S, strict=False)
-                    for (_, address), profile in all_sources.get(from_node, {}).items():
-                        if ipaddress.IPv4Address(address) in net:
-                            carried[via, address] = profile
-                ent = {"category": cat, **_path_origin(P, key, subs, arrivals=carried)}
-            elif action == "exit":
-                Q = r.get("node")
-                if not Q or Q not in nodes or Q == P:
-                    continue
-                dev_p, dev_q, lk = _link_devs(nodes, P, Q)
-                T = sp["_targets"].get(Q) if sp.get("_targets") else None
-                if not (dev_p and dev_q and lk) or T is None or T > SWG_RT_MAX:
-                    continue
-                ent = {"category": cat, "action": "exit", "via_iface": dev_p, "table": T}
-                for S in subs:
-                    _de = {"subnet": S, "dev": dev_p, "table": T, "killswitch": False, "scope": "rule", "egress_ip": "", "gw": ""}
-                    dx.append(_de)
-                sp["allowed"][dev_p] = "0.0.0.0/0"
-                _X = _ip4(((nodes.get(P) or {}).get("default_routing_exit_ips") or {}).get(Q))
-                _lka = str(lk).split("/")[0]
-                add_exit(Q, _lka, dev_q, T, _X, "", lk.split("/")[0])
-                slot(Q).setdefault("_hop2", {})[_lka] = True
+            if action == "exit":
+                # Mesh transit terminates here. A saved forwarding rule cannot add a second hop.
+                ent = {"category": cat, "action": "block"}
             elif cat == "all" and action == "direct":
                 break
             else:
@@ -12351,16 +12407,44 @@ def cascade_plan(nodes, snaps, custom_lists=None, roster=None, pool=None):
             if cat == "all":
                 break
         if ents:
-            for _e in dx:
-                _dx_add(sp, _e)
             sp["arrivals"] = {"subnets": subs, "entries": ents}
+
+    for (exit_node, address), candidates in sorted(client_routes.items()):
+        def policy(route):
+            wire = route["wire"]
+            return wire["iif"], wire["dev"], wire.get("wan_iface") or "", route["egress_ip"], bool(wire.get("http_dns"))
+
+        routes = [route for route, _, _, _ in candidates]
+        clash = len({policy(route) for route in routes}) != 1
+        route = min(routes, key=lambda route: route["wire"]["table"])
+        if clash or client_addresses[address] > 1 or _clash_of(route["origin"], address, exit_node):
+            slot(exit_node).setdefault("exit_policy_conflicts", set()).add(address)
+            for candidate in routes:
+                slot(candidate["origin"]).setdefault("exit_policy_conflicts", set()).add(address)
+            continue
+        wire = route["wire"]
+        key = hashlib.sha256(json.dumps([exit_node, address, policy(route)]).encode()).hexdigest()[:24]
+        iif, dev, wan, egress, _ = policy(route)
+        table = wire["table"]
+        add_exit(exit_node, address, iif, table, egress, wan, route["peer_ip"], personal=bool(dev), explicit=True)
+        sn = slot(exit_node)
+        sn["cascade_paths"]["incoming"].append(dict(wire, client=True, address=address, key=key))
+        if dev:
+            sn["forward"].append({"subnet": address, "via_iface": dev, "table": table})
+            _dx_add(sn, {"subnet": address, "dev": dev, "table": table, "scope": "rule", "killswitch": True})
+        if key in (_cascade_report((snaps or {}).get(exit_node)).get("clients_ready") or ()):
+            for candidate, source_map, source, priority in candidates:
+                if source not in source_map or priority < source_map[source][0]:
+                    source_map[source] = priority, candidate["mark"]
 
     for sn in plans.values():
         wire = sn.get("cascade_paths") or {}
         if "choices" in wire:
             wire["choices"] = [{"table": e["table"], "default": e["default"],
-                                "sources": [[dev, addr, table] for (dev, addr), table in sorted(e["sources"].items())]}
+                                "sources": [[dev, addr, table] for (dev, addr), (_, table) in sorted(e["sources"].items())]}
                                for e in wire["choices"].values()]
+        if sn.get("exit_policy_conflicts"):
+            sn["exit_policy_conflicts"] = sorted(sn["exit_policy_conflicts"])
         for k in ("_fwd_seen", "_smart_seen", "_exit_seen", "_leg_seen", "_targets", "_from", "_auto", "_hop2", "_dx_seen"):
             sn.pop(k, None)
         if sn.get("_clash"):
@@ -14486,6 +14570,10 @@ def api(method, path, qs, body, deps):
                                         for lst in _node_block_lists(c)
                                         for prs in _block_feeds(_nb_bc[0], _nb_bc[1], nid, c.get("routing_mode") or "kernel", lst)[0].values()
                                         for sid, t in prs))
+            conflicts = (deps.get("exit_policy_conflicts") or {}).get(nid)
+            if conflicts:
+                _iss.append(perr("Conflicting exit policies or addresses for {v1} — traffic through that exit is blocked.",
+                                 v1=", ".join(conflicts)))
             out.append({"id": nid, "name": c.get("name", nid), "color": c.get("color"),
                         "transport": "https",
                         **(lambda r: {"mesh_gen_reasons": r} if r else {})(
@@ -14569,7 +14657,7 @@ def api(method, path, qs, body, deps):
                         "exits_unsupported": _x_unsup,
                         **({"static_exit_supported": True} if static_exit_supported(snap) else {}),
                         **({"cascade_paths_supported": True} if _cascade_report(snap).get("v") in (1, 2) else {}),
-                        **({"cascade_failover_supported": True} if _cascade_report(snap).get("v") == 2 else {}),
+                        **({"cascade_failover_supported": True} if _cascade_report(snap).get("v") == 3 else {}),
                         "cascade_status": (deps.get("cascade_status") or {}).get(nid) or {},
                         "exit_candidates": [dict(x, offerable=(w is None), why_not=(w or ""))
                                             for x, w in ((x, _exr(x.get("name")))
@@ -15002,6 +15090,9 @@ def api(method, path, qs, body, deps):
                 if _why:
                     return 400, {"ok": False, "error": "reserved mesh subnet must be an IPv4 range of /31 or larger",
                                  "code": "bad_request"}
+                _conflict = mesh_client_subnet_conflict(deps, nodes, _ms)
+                if _conflict:
+                    return 400, {"ok": False, "error": _conflict, "code": "bad_request"}
             if _ms:
                 base["mesh_subnet"] = _ms
             if str(rsv.get("mesh_port_base") or "").strip():
@@ -17097,7 +17188,7 @@ def api(method, path, qs, body, deps):
             nodes[nid]["mesh_port"] = int(mp) if mp else ""
         if "mesh_subnet" in body:
             ms = (body.get("mesh_subnet") or "").strip()
-            if ms and ms != (nodes[nid].get("mesh_subnet") or ""):
+            if ms and ms != _mesh_before[0]:
                 _why = mesh_pool_refusal(ms)
                 if _why == "cidr":
                     return 400, {"ok": False, "error": "mesh subnet must be a CIDR (or blank)", "code": "bad_request"}
@@ -17113,6 +17204,10 @@ def api(method, path, qs, body, deps):
                     return 400, {"ok": False, **perr("{v1} holds too few mesh links for this node ({v2} fit, {v3} "
                                                      "needed) — choose a larger subnet, or leave it blank to use the "
                                                      "panel's", v1=ms, v2=max(0, _room), v3=_need), "code": "bad_request"}
+            if ms != _mesh_before[0]:
+                _conflict = mesh_client_subnet_conflict(deps, nodes, ms or mesh_cfg(deps)["subnet"])
+                if _conflict:
+                    return 400, {"ok": False, "error": _conflict, "code": "bad_request"}
             nodes[nid]["mesh_subnet"] = ms
         if "mesh_prefix" in body:
             nodes[nid]["mesh_prefix"] = re.sub(r"[^a-z0-9_]", "", (body.get("mesh_prefix") or "").lower())[:6]
@@ -19273,6 +19368,8 @@ class Handler(BaseHTTPRequestHandler):
         accounts = socks_pool(Handler.deps)
         cas_plans = cascade_plan(nodes, Handler.deps.get("node_snaps") or {}, _clists, roster=roster, pool=accounts)
         Handler.deps["cascade_status"] = {n: p["pool_route_status"] for n, p in cas_plans.items() if p.get("pool_route_status")}
+        Handler.deps["exit_policy_conflicts"] = {n: p["exit_policy_conflicts"] for n, p in cas_plans.items()
+                                                 if p.get("exit_policy_conflicts")}
         Handler.deps["cas_capped"] = {_n: _p["_capped"] for _n, _p in cas_plans.items() if _p.get("_capped")}
         Handler.deps["cas_legs"] = {_n: _p["_legs"] for _n, _p in cas_plans.items() if _p.get("_legs")}
         Handler.deps["cas_reach"] = {_n: _p["_reach"] for _n, _p in cas_plans.items() if _p.get("_reach")}
@@ -19286,9 +19383,11 @@ class Handler(BaseHTTPRequestHandler):
         for _ifn, _mpeers in desired_mesh_for_node(nodes, nid, mesh_cfg(Handler.deps)["keepalive"],
                                                     my_plan.get("allowed"), Handler.deps.get("node_snaps")).items():
             desired.setdefault(_ifn, []).extend(_mpeers)
+        mesh_clients = _cascade_client_sources(roster, nodes, Handler.deps.get("node_snaps") or {})
         mesh_access = {
-            lr["iface"]: {"local": lr["address"], "peer": lr["peer_address"]}
-            for lr in (node.get("links") or {}).values()
+            lr["iface"]: {"local": lr["address"], "peer": lr["peer_address"],
+                          "clients": sorted({address for _, address in mesh_clients.get(other, {})})}
+            for other, lr in (node.get("links") or {}).items()
             if all(lr.get(k) for k in ("iface", "address", "peer_address"))
         }
         snap_ifs = snap.get("interfaces") or {}
@@ -19749,7 +19848,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "create": node.get("create") or None,
                                 "turn": node.get("turn") or {},
                                 "iface_key": node.get("iface_key") or {},
-                                "cascade": {"forward": my_plan.get("forward") or [], "exit": my_plan.get("exit") or [],
+                                "cascade": {"version": 3, "forward": my_plan.get("forward") or [], "exit": my_plan.get("exit") or [],
                                             **({"cascade_paths": my_plan["cascade_paths"]} if my_plan.get("cascade_paths") else {}),
                                             **({"static_egress": my_plan["static_egress"]} if my_plan.get("static_egress") else {}),
                                             "devexit": my_plan.get("devexit") or []},
